@@ -1,3 +1,4 @@
+import CoreImage.CIFilterBuiltins
 import ServiceManagement
 import SwiftUI
 
@@ -27,8 +28,10 @@ struct Panel: View {
     let monitor: Monitor
     var isShown = true
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
-    @AppStorage("showsDone") private var showsDone = true
-    @AppStorage("showsSettings") private var showsSettings = true
+    // Sections fold again whenever the panel closes, so it always opens short.
+    @State private var showsDone = false
+    @State private var showsSettings = false
+    @State private var showsWakeLink = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -56,7 +59,7 @@ struct Panel: View {
             }
 
             if !monitor.done.isEmpty {
-                Divider().padding(.vertical, 14)
+                Divider().padding(.vertical, 8)
                 foldingHeader("Done", monitor.done.count, isOpen: $showsDone)
                 if showsDone {
                 VStack(alignment: .leading, spacing: 12) {
@@ -72,15 +75,22 @@ struct Panel: View {
                 }
             }
 
-            Divider().padding(.vertical, 14)
+            Divider().padding(.vertical, 8)
             foldingHeader("Settings", nil, isOpen: $showsSettings)
             if showsSettings {
                 controls
             }
         }
-        .padding(18)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
         .frame(width: 340)
         .environment(\.panelIsShown, isShown)
+        .onChange(of: isShown) { _, shown in
+            guard !shown else { return }
+            showsDone = false
+            showsSettings = false
+            showsWakeLink = false
+        }
         .onReceive(NotificationCenter.default.publisher(for: .awakePanelWillOpen)) { _ in
             opensAtLogin = SMAppService.mainApp.status == .enabled
         }
@@ -119,6 +129,25 @@ struct Panel: View {
                 .disabled(keeper.isAsking)
             if let lidNote = keeper.lidNote {
                 note(lidNote)
+            }
+            HStack(spacing: 6) {
+                Text("Wake from iPhone")
+                if keeper.wakesRemotely {
+                    Button { showsWakeLink.toggle() } label: {
+                        Image(systemName: "qrcode")
+                            .foregroundStyle(showsWakeLink ? .primary : .secondary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(showsWakeLink ? "Hide the wake link" : "Show the wake link")
+                }
+                Spacer()
+                Toggle("", isOn: Binding(get: { keeper.wakesRemotely }, set: { keeper.setWakesRemotely($0) }))
+                    .labelsHidden()
+                    .disabled(keeper.isAsking)
+            }
+            if keeper.wakesRemotely, showsWakeLink, let link = keeper.wakeLink {
+                WakeLink(link: link)
             }
             SwitchRow("Reconnect Wi-Fi when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
             SwitchRow("Pause agents when hot", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
@@ -171,6 +200,45 @@ struct Panel: View {
         Text(text)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+    }
+}
+
+// Opening the link on the iPhone sends a message through ntfy.sh. The sleeping Mac checks for it every 5 minutes.
+struct WakeLink: View {
+    let link: URL
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if let code = qrCode(link.absoluteString) {
+                Image(nsImage: code)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: 76, height: 76)
+                    .padding(4)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 5))
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Scan or open on your iPhone. Checked every 5 minutes while asleep.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Copy Link") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(link.absoluteString, forType: .string)
+                }
+            }
+        }
+    }
+
+    private func qrCode(_ text: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(text.utf8)
+        filter.correctionLevel = "M"
+        guard let output = filter.outputImage else { return nil }
+        let rep = NSCIImageRep(ciImage: output)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 }
 
