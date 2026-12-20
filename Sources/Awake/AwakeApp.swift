@@ -68,7 +68,7 @@ struct Panel: View {
 
             if !monitor.done.isEmpty {
                 Divider().padding(.vertical, 8)
-                foldingHeader("Done", monitor.done.count, isOpen: $showsDone)
+                foldingHeader("Done", isOpen: $showsDone)
                 if showsDone {
                 VStack(alignment: .leading, spacing: 12) {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
@@ -84,7 +84,7 @@ struct Panel: View {
             }
 
             Divider().padding(.vertical, 8)
-            foldingHeader("Settings", nil, isOpen: $showsSettings)
+            foldingHeader("Settings", isOpen: $showsSettings)
             if showsSettings {
                 controls
             }
@@ -113,12 +113,12 @@ struct Panel: View {
             .padding(.bottom, 8)
     }
 
-    private func foldingHeader(_ title: String, _ count: Int?, isOpen: Binding<Bool>) -> some View {
+    private func foldingHeader(_ title: String, isOpen: Binding<Bool>) -> some View {
         Button {
             isOpen.wrappedValue.toggle()
         } label: {
             HStack(spacing: 5) {
-                Text(count.map { "\(title) (\($0))" } ?? title)
+                Text(title)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
                     .rotationEffect(.degrees(isOpen.wrappedValue ? 90 : 0))
