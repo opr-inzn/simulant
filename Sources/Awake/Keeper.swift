@@ -28,14 +28,18 @@ final class Keeper {
     private var wifiLostSince: Date?
     private var lastWifiFix = Date.distantPast
     private let agentsWork: @MainActor () -> Bool
-    private var lastWork = Date.distantPast
+    private(set) var lastWork = Date.distantPast
     // Awake made the lid mode file and expects it to be there.
-    private var flagMade = false
+    private(set) var flagMade = false
     // Sleep is off with the lid closed, because of the lid mode file or a wake link.
-    private var holding = false
+    private(set) var holding = false
+    // When the wake link opened on the iPhone stops keeping the Mac awake.
+    private(set) var wakeLinkEnds: Date?
+    // Other apps that ask macOS to skip idle sleep, for the panel.
+    private(set) var otherHolders: [String] = []
     private var sleepsWhenFree = false
     // Agents pause between steps, so agent lid mode lasts this long after the last one stopped working.
-    private static let agentGrace: TimeInterval = 120
+    nonisolated static let agentGrace: TimeInterval = 120
     // The lid mode file holds this text while an agent works. Earlier versions of Awake left it empty, and Awake replaces such a file.
     nonisolated private static let agentsMark = "agents"
     nonisolated private static let folder: URL = {
@@ -72,7 +76,8 @@ final class Keeper {
         // Awake restarted while agent lid mode was on, so the agents get the usual time to show up again.
         if flag == Self.agentsMark { lastWork = Date() }
         flagMade = installed && flag != nil
-        holding = flagMade || Self.wakeLinkHolds()
+        wakeLinkEnds = Self.wakeLinkEnd()
+        holding = flagMade || wakeLinkEnds != nil
         // Awake may have quit after the Mac stopped holding but before it slept, so the first tick checks the lid.
         sleepsWhenFree = !holding
         wakesRemotely = installed && Self.wakeTopic != nil && FileManager.default.fileExists(atPath: Self.remoteFlag.path)
@@ -199,7 +204,9 @@ final class Keeper {
         } else if lidNote == Self.lowBatteryNote {
             lidNote = nil
         }
-        let holds = flagMade || Self.wakeLinkHolds()
+        let linkEnds = Self.wakeLinkEnd()
+        if linkEnds != wakeLinkEnds { wakeLinkEnds = linkEnds }
+        let holds = flagMade || linkEnds != nil
         if holding, !holds { sleepsWhenFree = true }
         if holds { sleepsWhenFree = false }
         holding = holds
@@ -259,11 +266,20 @@ final class Keeper {
         }
     }
 
-    private func tick() {
+    // Brings what the panel shows up to date when it opens, instead of at the next tick.
+    func refresh() {
         updateLid()
         if sleepLeftOff {
             sleepLeftOff = !holding && Self.sleepIsDisabled()
         }
+        Task {
+            let names = await Task.detached { Self.otherAppsKeepingAwake() }.value
+            if names != otherHolders { otherHolders = names }
+        }
+    }
+
+    private func tick() {
+        refresh()
         if fixesWifi, isAwake || holding, !wifiOK, !internetOK, let since = wifiLostSince,
            Date().timeIntervalSince(since) > 60, Date().timeIntervalSince(lastWifiFix) > 300 {
             lastWifiFix = Date()
@@ -288,12 +304,45 @@ final class Keeper {
         UserDefaults.standard.string(forKey: "wakeTopic").flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    // The helper keeps the Mac awake for 10 minutes after it saw the wake link opened, the same test as its requested(), unless the battery is low.
-    nonisolated private static func wakeLinkHolds() -> Bool {
+    // The helper keeps the Mac awake for 10 minutes after it saw the wake link opened, the same test as its requested(), unless the battery is low. nil when it does not.
+    nonisolated private static func wakeLinkEnd() -> Date? {
         guard let text = try? String(contentsOfFile: wakeRequestPath, encoding: .utf8),
               let first = text.split(separator: " ").first, let time = TimeInterval(first),
-              Date().timeIntervalSince1970 - time < 600 else { return false }
-        return !batteryIsLow()
+              Date().timeIntervalSince1970 - time < 600, !batteryIsLow() else { return nil }
+        return Date(timeIntervalSince1970: time + 600)
+    }
+
+    // The apps holding a sleep assertion, named after the app a process belongs to. caffeinate and runningboardd hold theirs on behalf of another process, which names it instead.
+    nonisolated private static func otherAppsKeepingAwake() -> [String] {
+        var out: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&out) == kIOReturnSuccess, let byProcess = out?.takeRetainedValue() as NSDictionary? else { return [] }
+        let me = Int(getpid())
+        var names = Set<String>()
+        for case let assertions as [[String: Any]] in byProcess.allValues {
+            for assertion in assertions {
+                let type = assertion["AssertionTrueType"] as? String ?? assertion["AssertType"] as? String
+                guard type == "PreventUserIdleSystemSleep" || type == "PreventSystemSleep",
+                      assertion["AssertLevel"] as? Int ?? 0 > 0,
+                      let owner = assertion["AssertPID"] as? Int else { continue }
+                let pid = assertion["AssertionOnBehalfOfPID"] as? Int ?? owner
+                guard owner != me, pid != me else { continue }
+                if let name = appName(pid_t(pid)) ?? assertion["Process Name"] as? String, !name.isEmpty {
+                    names.insert(name)
+                }
+            }
+        }
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    // The outermost app bundle the process runs from, so a helper inside an app gets the app's name, or else the program's name.
+    nonisolated private static func appName(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        let path = String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        if let app = path.range(of: ".app/") {
+            return (String(path[..<app.lowerBound]) as NSString).lastPathComponent
+        }
+        return (path as NSString).lastPathComponent
     }
 
     // Runs as root from launchd, also after a restart.
@@ -454,7 +503,7 @@ final class Keeper {
     }
 
     // What pmset -g shows as SleepDisabled, read without starting pmset.
-    nonisolated private static func sleepIsDisabled() -> Bool {
+    nonisolated static func sleepIsDisabled() -> Bool {
         rootDomainFlag("SleepDisabled")
     }
 

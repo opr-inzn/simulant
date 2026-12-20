@@ -20,13 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let monitor = Monitor()
-        // Agents paused for heat continue once the Mac is cool. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
-        // A T3 Code thread waiting on a background command has that command still running, so it counts too.
-        let keeper = Keeper(agentsWork: {
-            monitor.isPaused || monitor.threads.contains {
-                $0.state == .working || ($0.state == .waiting && ($0.source == .claudeCode || $0.pending == .tool))
-            }
-        })
+        let keeper = Keeper(agentsWork: { monitor.agentsWork })
         status = StatusController(keeper: keeper, monitor: monitor)
     }
 }
@@ -63,6 +57,10 @@ struct Panel: View {
                     .frame(maxHeight: monitor.active.count > 5 ? 380 : nil)
                     .fixedSize(horizontal: false, vertical: monitor.active.count <= 5)
                     }
+
+                    Divider().padding(.vertical, 8)
+                    header("Sleep", nil)
+                    SleepReasons(keeper: keeper, monitor: monitor, now: context.date)
                 }
             }
 
@@ -103,6 +101,7 @@ struct Panel: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .awakePanelWillOpen)) { _ in
             opensAtLogin = SMAppService.mainApp.status == .enabled
+            keeper.refresh()
         }
     }
 
@@ -194,10 +193,6 @@ struct Panel: View {
             if monitor.isPaused {
                 note("\(monitor.pausedCount) programs are paused. They start again after 2 minutes of cool.")
             }
-            if keeper.sleepLeftOff {
-                Button("Let the Mac sleep again") { keeper.allowSleepAgain() }
-                note("Sleep was left off the last time Awake ran.")
-            }
             SwitchRow("Open at login", isOn: Binding(get: { opensAtLogin }, set: { on in
                 do {
                     if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -225,6 +220,86 @@ struct Panel: View {
         Text(text)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+    }
+}
+
+// What keeps the Mac from sleeping right now. Awake's own reasons come first, then other apps.
+struct SleepReasons: View {
+    let keeper: Keeper
+    let monitor: Monitor
+    let now: Date
+
+    private struct Reason {
+        let symbol: String
+        let text: String
+        var help = ""
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(reasons.enumerated()), id: \.offset) { _, reason in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: reason.symbol)
+                        .frame(width: 14)
+                    Text(reason.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .help(reason.help)
+            }
+            if keeper.sleepLeftOff {
+                Button("Let the Mac sleep again") { keeper.allowSleepAgain() }
+                    .disabled(keeper.isAsking)
+                    .controlSize(.small)
+                    .padding(.top, 2)
+            }
+        }
+        .font(.system(size: 11))
+        .foregroundStyle(.secondary)
+    }
+
+    private var reasons: [Reason] {
+        var list: [Reason] = []
+        // Sleep off: the Mac stays awake even with the lid closed.
+        if keeper.flagMade {
+            let agents = monitor.keepingAwake
+            let working = agents.filter { $0.state == .working }.count
+            let waiting = agents.count - working
+            if monitor.isPaused {
+                list.append(Reason(symbol: "thermometer.medium", text: "Off while agents are paused for heat", help: "They start again after 2 minutes of cool."))
+            } else if !agents.isEmpty {
+                let parts = [working > 0 ? "\(working) \(working == 1 ? "agent works" : "agents work")" : nil,
+                             waiting > 0 ? "\(waiting) \(waiting == 1 ? "waits" : "wait")" : nil].compactMap { $0 }
+                let text = working == 0 ? "Off while \(waiting) \(waiting == 1 ? "agent waits" : "agents wait")" : "Off while " + parts.joined(separator: " and ")
+                list.append(Reason(symbol: "sparkles", text: text, help: "Lid closed while agents work is on, so the Mac does not sleep, even with the lid closed. A quiet Claude Code session counts for up to 30 minutes, since a long build looks the same. A T3 Code thread waiting on a background command counts too."))
+            } else {
+                let left = Int(keeper.lastWork.addingTimeInterval(Keeper.agentGrace).timeIntervalSince(now).rounded(.up))
+                let text = left > 0 ? "Off for \(left / 60):" + String(format: "%02d", left % 60) + " more, the last agent finished" : "On again in a moment, the last agent finished"
+                list.append(Reason(symbol: "hourglass", text: text, help: "Agents pause between steps, so sleep stays off for 2 minutes after the last one stops."))
+            }
+        }
+        if let ends = keeper.wakeLinkEnds, ends > now {
+            let minutes = Int(ends.timeIntervalSince(now) / 60) + 1
+            list.append(Reason(symbol: "iphone", text: "Off for \(minutes) more min, woken from iPhone", help: "The wake link keeps the Mac awake for 10 minutes so an agent can start."))
+        }
+        if keeper.sleepLeftOff {
+            list.append(Reason(symbol: "exclamationmark.triangle", text: "Off since the last time Awake ran", help: "Awake quit while sleep was off and did not turn it back on."))
+        } else if !keeper.holding, Keeper.sleepIsDisabled() {
+            list.append(Reason(symbol: "exclamationmark.triangle", text: "Off, but not by Awake", help: "Something ran pmset -a disablesleep 1. pmset -a disablesleep 0 turns sleep back on."))
+        }
+        // Idle sleep off: closing the lid still puts the Mac to sleep.
+        if keeper.isAwake {
+            list.append(Reason(symbol: "cup.and.saucer", text: "Stay awake is on", help: "The Mac does not sleep when idle. Closing the lid still puts it to sleep."))
+        }
+        let others = keeper.otherHolders
+        if !others.isEmpty {
+            let names = ListFormatter.localizedString(byJoining: others)
+            let verb = others.count == 1 ? "keeps" : "keep"
+            list.append(Reason(symbol: "app.badge", text: list.isEmpty ? "\(names) \(verb) it awake" : "\(names) also \(verb) it awake", help: "These apps ask macOS to skip idle sleep. Closing the lid still puts the Mac to sleep."))
+        }
+        if list.isEmpty {
+            list.append(Reason(symbol: "moon.zzz", text: "On. Nothing keeps the Mac awake."))
+        }
+        return list
     }
 }
 

@@ -26,6 +26,14 @@ final class Monitor {
     var active: [AgentThread] { threads.filter(\.state.isActive).sorted { $0.since < $1.since } }
     var done: [AgentThread] { Array(threads.filter { !$0.state.isActive }.sorted { $0.since > $1.since }.prefix(6)) }
 
+    // The threads that keep the Mac awake in agent lid mode. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
+    // A T3 Code thread waiting on a background command has that command still running, so it counts too.
+    var keepingAwake: [AgentThread] {
+        threads.filter { $0.state == .working || ($0.state == .waiting && ($0.source == .claudeCode || $0.pending == .tool)) }
+    }
+    // Agents paused for heat continue once the Mac is cool, so they count as well.
+    var agentsWork: Bool { isPaused || !keepingAwake.isEmpty }
+
     private var coolSince: Date?
     private let stoppedURL: URL = {
         let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Awake")
