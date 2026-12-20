@@ -157,13 +157,27 @@ struct Panel: View {
                 HStack(spacing: 4) {
                     Text("Battery limit")
                     Spacer()
-                    Picker("Battery limit", selection: Binding(get: { monitor.batteryLimit }, set: { monitor.batteryLimit = $0 })) {
+                    // A plain value that opens the list, instead of a boxed pop-up button.
+                    Menu {
+                        // In a menu, a toggle shows as an item with a checkmark.
                         ForEach(Set([35, 38, 40, 42, 45, monitor.batteryLimit]).sorted(), id: \.self) { limit in
-                            Text("\(limit) °C").tag(limit)
+                            Toggle("\(limit) °C", isOn: Binding(get: { monitor.batteryLimit == limit }, set: { _ in monitor.batteryLimit = limit }))
                         }
+                        // The settings use switches and a custom button style. Menu items need the standard ones to show as normal menu items.
+                        .toggleStyle(.automatic)
+                        .buttonStyle(.automatic)
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("\(monitor.batteryLimit) °C")
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 8, weight: .semibold))
+                        }
+                        .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
                     }
-                    .pickerStyle(.menu)
-                    .labelsHidden()
+                    .menuStyle(.button)
+                    .buttonStyle(NoPressButtonStyle())
+                    .menuIndicator(.hidden)
                     .fixedSize()
                 }
                 .help("Agents pause when macOS says the Mac is hot, or when the battery reaches this heat.")
