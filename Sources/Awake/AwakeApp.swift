@@ -297,7 +297,8 @@ struct ActiveRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 11) {
-            TaskIcon(seed: thread.iconSeed, color: thread.color, motion: isPaused ? .none : thread.state == .working ? .spark : .pulse)
+            TaskIcon(seed: thread.iconSeed, color: thread.color, motion: isPaused ? .none : thread.state == .working ? .spark : .pulse,
+                     dot: thread.state == .waiting ? Color(red: 0.96, green: 0.78, blue: 0.28) : nil)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(thread.title)
@@ -375,10 +376,10 @@ extension AgentThread {
         case .claudeCode: "claudeAgent"
         case .t3: driver.lowercased()
         }
-        if family.hasPrefix("claude") { return Color(red: 0.85, green: 0.47, blue: 0.34) }
-        if family.hasPrefix("codex") { return Color(red: 0.36, green: 0.78, blue: 0.62) }
-        if family.hasPrefix("antigravity") { return Color(red: 0.42, green: 0.60, blue: 0.98) }
-        if family.hasPrefix("muse") { return Color(red: 0.70, green: 0.52, blue: 0.98) }
+        if family.hasPrefix("claude") { return Color(red: 0.98, green: 0.62, blue: 0.26) }
+        if family.hasPrefix("codex") { return Color(red: 0.70, green: 0.52, blue: 0.98) }
+        if family.hasPrefix("antigravity") { return Color(red: 0.40, green: 0.82, blue: 0.48) }
+        if family.hasPrefix("muse") { return Color(red: 0.42, green: 0.60, blue: 0.98) }
         if family.contains("mistral") { return Color(red: 0.96, green: 0.78, blue: 0.28) }
         let others = [Color(red: 0.96, green: 0.45, blue: 0.66), Color(red: 0.30, green: 0.80, blue: 0.86), Color(red: 0.72, green: 0.84, blue: 0.36)]
         var random = SeededRandom(seed: family)

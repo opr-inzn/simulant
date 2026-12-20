@@ -21,6 +21,11 @@ enum ThreadState: Sendable {
     var isActive: Bool { self == .working || self == .waiting }
 }
 
+// What a Claude Code session's last turn is waiting on: a question for the user, or a tool that has not returned yet.
+enum PendingTool: Sendable {
+    case none, question, tool
+}
+
 struct AgentThread: Identifiable, Sendable, Equatable {
     let id: String
     let title: String
@@ -30,11 +35,12 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     let project: String
     var provider = ""
     var driver = ""
+    var pending = PendingTool.none
 
     var projectName: String { (project as NSString).lastPathComponent }
 
     func with(state: ThreadState, since: Date) -> AgentThread {
-        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, driver: driver)
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, driver: driver, pending: pending)
     }
 }
 
@@ -149,7 +155,7 @@ enum ThreadScanner {
                 case "task_complete": state = .done; since = time; sawTurn = true
                 case "turn_aborted": state = .stopped; since = time; sawTurn = true
                 default:
-                    if type.hasSuffix("approval_request") {
+                    if type.hasSuffix("approval_request") || type == "request_user_input" {
                         if state == .working { state = .waiting }
                     } else if state == .waiting {
                         state = .working
@@ -190,10 +196,24 @@ enum ThreadScanner {
     }
 
     private static func settle(_ thread: AgentThread, modified: Date) -> AgentThread {
-        let age = Date().timeIntervalSince(modified)
-        let state: ThreadState = age < 30 ? .working : age < staleAfter ? .waiting : .stopped
+        let state = claudeState(endedTurn: false, pending: thread.pending, modified: modified)
         return thread.with(state: state, since: state.isActive ? thread.since : modified)
     }
+
+    // A question waits on the user at once. A tool that has not returned, such as a long build, is working however quiet the file is.
+    // With nothing pending, a quiet file means Claude is stuck or waiting on a permission prompt, which the transcript does not record.
+    private static func claudeState(endedTurn: Bool, pending: PendingTool, modified: Date) -> ThreadState {
+        let age = Date().timeIntervalSince(modified)
+        if endedTurn { return .done }
+        if age >= staleAfter { return .stopped }
+        switch pending {
+        case .question: return .waiting
+        case .tool: return .working
+        case .none: return age < 30 ? .working : .waiting
+        }
+    }
+
+    private static let questionTools: Set<String> = ["AskUserQuestion", "ExitPlanMode"]
 
     private static func claudeSession(_ file: URL, modified: Date) -> AgentThread? {
         var title: String?
@@ -201,6 +221,7 @@ enum ThreadScanner {
         var promptTime: Date?
         var endedTurn = false
         var cwd: String?
+        var tools: [String: String] = [:]
         for line in tailLines(file.path) {
             guard let object = json(line), let type = object["type"] as? String else { continue }
             if object["entrypoint"] as? String == "t3-code" { return nil }
@@ -211,20 +232,29 @@ enum ThreadScanner {
             case "last-prompt": lastPrompt = object["lastPrompt"] as? String
             case "user":
                 let content = (object["message"] as? [String: Any])?["content"]
-                let isPrompt = content is String || ((content as? [[String: Any]])?.contains { $0["type"] as? String == "text" } ?? false)
+                let blocks = content as? [[String: Any]] ?? []
+                for block in blocks where block["type"] as? String == "tool_result" {
+                    if let id = block["tool_use_id"] as? String { tools[id] = nil }
+                }
+                let isPrompt = content is String || blocks.contains { $0["type"] as? String == "text" }
                 if isPrompt {
                     promptTime = (object["timestamp"] as? String).flatMap(parseDate)
                     endedTurn = false
+                    tools = [:]
                 }
             case "assistant":
-                endedTurn = (object["message"] as? [String: Any])?["stop_reason"] as? String == "end_turn"
+                let message = object["message"] as? [String: Any]
+                for block in message?["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
+                    if let id = block["id"] as? String { tools[id] = block["name"] as? String ?? "" }
+                }
+                endedTurn = message?["stop_reason"] as? String == "end_turn"
             default: break
             }
         }
-        let age = Date().timeIntervalSince(modified)
-        let state: ThreadState = endedTurn ? .done : age < 30 ? .working : age < staleAfter ? .waiting : .stopped
+        let pending: PendingTool = tools.isEmpty ? .none : tools.values.contains(where: questionTools.contains) ? .question : .tool
+        let state = claudeState(endedTurn: endedTurn, pending: pending, modified: modified)
         let name = title ?? lastPrompt.map(firstLine) ?? "Claude Code session"
-        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd))
+        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd), pending: pending)
     }
 
     // MARK: Helpers
