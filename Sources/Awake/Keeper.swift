@@ -11,6 +11,7 @@ final class Keeper {
     private(set) var lidNote: String?
     private(set) var sleepLeftOff = false
     private(set) var wifiOK = true
+    private(set) var wakesRemotely = false
     var fixesWifi = UserDefaults.standard.object(forKey: "fixesWifi") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fixesWifi, forKey: "fixesWifi") }
     }
@@ -31,14 +32,23 @@ final class Keeper {
 
     init() {
         Self.removeOldGuardFiles()
+        // The topic is part of the helper's settings, so it is made before the helper is installed and turning on Wake from iPhone needs no password.
+        if Self.wakeTopic == nil {
+            UserDefaults.standard.set("awake-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), forKey: "wakeTopic")
+        }
         lidClosedOK = Self.helperIsInstalled() && FileManager.default.fileExists(atPath: Self.lidFlag.path)
+        wakesRemotely = Self.helperIsInstalled() && Self.wakeTopic != nil && FileManager.default.fileExists(atPath: Self.remoteFlag.path)
         sleepLeftOff = !lidClosedOK && Self.sleepIsDisabled()
         if lidClosedOK || UserDefaults.standard.bool(forKey: "isAwake") {
             setAwake(true)
         }
-        // Lid mode is on but the helper is missing or from an older Awake, so it is installed again. That asks for the password.
-        if !lidClosedOK, FileManager.default.fileExists(atPath: Self.lidFlag.path) {
-            setLidClosed(true)
+        // Lid mode or waking from the iPhone is on but the helper is missing or from an older Awake, so it is installed again. That asks for the password.
+        if !Self.helperIsInstalled() {
+            if FileManager.default.fileExists(atPath: Self.lidFlag.path) {
+                setLidClosed(true)
+            } else if FileManager.default.fileExists(atPath: Self.remoteFlag.path) {
+                setWakesRemotely(true)
+            }
         }
 
         wifiMonitor.pathUpdateHandler = { [weak self] path in
@@ -88,20 +98,51 @@ final class Keeper {
         }
         guard !isAsking, !lidClosedOK else { return }
         lidNote = nil
+        withHelper { [weak self] installed in
+            guard let self else { return }
+            if installed {
+                self.turnOnLidMode()
+            } else {
+                try? FileManager.default.removeItem(at: Self.lidFlag)
+                self.lidNote = "Lid mode could not start."
+            }
+        }
+    }
+
+    // The sleeping Mac wakes every 5 minutes and asks ntfy.sh whether the wake link was opened. If it was, the helper keeps the Mac awake and Awake turns lid mode on.
+    func setWakesRemotely(_ on: Bool) {
+        guard on else {
+            try? FileManager.default.removeItem(at: Self.remoteFlag)
+            wakesRemotely = false
+            return
+        }
+        guard !isAsking, !wakesRemotely else { return }
+        guard FileManager.default.createFile(atPath: Self.remoteFlag.path, contents: nil) else { return }
+        withHelper { [weak self] installed in
+            guard let self else { return }
+            if installed {
+                self.wakesRemotely = true
+            } else {
+                try? FileManager.default.removeItem(at: Self.remoteFlag)
+            }
+        }
+    }
+
+    var wakeLink: URL? {
+        Self.wakeTopic.flatMap { URL(string: "https://ntfy.sh/\($0)/trigger") }
+    }
+
+    // Only installing or updating the root helper asks for the password.
+    private func withHelper(_ done: @escaping @MainActor (Bool) -> Void) {
         guard !Self.helperIsInstalled() else {
-            turnOnLidMode()
+            done(true)
             return
         }
         isAsking = true
         Task {
             let installed = await Task.detached { Self.installHelper() }.value
             isAsking = false
-            if installed {
-                turnOnLidMode()
-            } else {
-                try? FileManager.default.removeItem(at: Self.lidFlag)
-                lidNote = "Lid mode could not start."
-            }
+            done(installed)
         }
     }
 
@@ -130,6 +171,12 @@ final class Keeper {
             lidClosedOK = false
             lidNote = "Lid mode stopped: battery was low"
         }
+        if let request = Self.wakeRequest(), request != UserDefaults.standard.string(forKey: "lastWakeRequest") {
+            UserDefaults.standard.set(request, forKey: "lastWakeRequest")
+            if wakesRemotely, !lidClosedOK, Self.helperIsInstalled() {
+                turnOnLidMode()
+            }
+        }
         if sleepLeftOff, !lidClosedOK {
             sleepLeftOff = Self.sleepIsDisabled()
         }
@@ -146,21 +193,90 @@ final class Keeper {
     }
 
     nonisolated static let lidFlag = folder.appending(path: "lid-mode")
+    nonisolated static let remoteFlag = folder.appending(path: "remote-wake")
     nonisolated private static let helperLabel = "local.awake.lidguard"
     nonisolated private static let helperFolder = "/Library/Application Support/Awake"
     nonisolated private static let helperScriptPath = helperFolder + "/lid-guard.sh"
     nonisolated private static let helperPlistPath = "/Library/LaunchDaemons/\(helperLabel).plist"
+    nonisolated private static let wakeRequestPath = helperFolder + "/wake-request"
 
-    // Runs as root from launchd, also after a restart. While the lid mode file exists, Awake runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. Awake may be gone for 30 seconds, so an update does not stop lid mode.
+    nonisolated private static var wakeTopic: String? {
+        UserDefaults.standard.string(forKey: "wakeTopic").flatMap { $0.isEmpty ? nil : $0 }
+    }
+
+    // The ID of the last wake link message the helper saw.
+    nonisolated private static func wakeRequest() -> String? {
+        guard let text = try? String(contentsOfFile: wakeRequestPath, encoding: .utf8) else { return nil }
+        return text.split(separator: " ").last.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    }
+
+    // Runs as root from launchd, also after a restart.
+    // Lid mode: while the lid mode file exists (or a wake link was opened in the last 10 minutes), Awake runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. Awake may be gone for 30 seconds, so an update does not stop lid mode.
+    // Wake from iPhone: while the remote wake file exists, it keeps a wake scheduled 5 minutes ahead. After each wake it asks ntfy.sh for new messages on the topic and, if the link was opened, keeps the Mac awake and wakes it fully.
+    // It never writes to the user's files, only checks whether they exist.
     nonisolated private static let helperScript = """
     #!/bin/sh
-    flag="$1"; uid="$2"; limit="$3"; held=0; gone=0
+    flag="$1"; uid="$2"; limit="$3"; topic="$4"; remote="$5"
+    dir="/Library/Application Support/Awake"; request="$dir/wake-request"; logfile="$dir/helper.log"
+    held=0; gone=0; sched=""; fresh=0; quiet=0; last=$(/bin/date +%s)
+    case "$topic" in *[!A-Za-z0-9_-]*) topic="";; esac
     disabled() { /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1'; }
+    log() {
+        [ "$(/usr/bin/stat -f %z "$logfile" 2>/dev/null || echo 0)" -gt 200000 ] && /bin/mv -f "$logfile" "$logfile.old"
+        echo "$(/bin/date '+%F %T') $*" >> "$logfile"
+    }
+    stamp() { /bin/date -r "$1" '+%m/%d/%y %H:%M:%S'; }
+    unschedule() {
+        [ -n "$sched" ] && [ "$sched" -gt "$(/bin/date +%s)" ] && /usr/bin/pmset schedule cancel wake "$(stamp "$sched")" >/dev/null 2>&1
+        sched=""
+    }
+    schedule() {
+        now=$(/bin/date +%s)
+        if [ -z "$sched" ] || [ $((sched - now)) -lt 120 ]; then
+            unschedule
+            sched=$((now + 300))
+            /usr/bin/pmset schedule wake "$(stamp "$sched")" >/dev/null 2>&1 || sched=""
+        fi
+    }
+    poll() {
+        since=$(/usr/bin/awk '{print $2}' "$request" 2>/dev/null)
+        case "$since" in ""|*[!A-Za-z0-9]*) since=$(( $(/bin/date +%s) - 600 ));; esac
+        out=$(/usr/bin/curl -fsS --max-time 8 "https://ntfy.sh/$topic/json?poll=1&since=$since" 2>/dev/null) || return 1
+        id=$(printf '%s\\n' "$out" | /usr/bin/grep '"event":"message"' | /usr/bin/tail -1 | /usr/bin/grep -Eo '"id":"[A-Za-z0-9]+"' | /usr/bin/cut -d'"' -f4)
+        [ -n "$id" ] || return 0
+        echo "$(/bin/date +%s) $id" > "$request"
+        log "wake link opened ($id)"
+        /usr/bin/caffeinate -u -t 5 >/dev/null 2>&1 &
+        return 0
+    }
+    requested() {
+        t=$(/usr/bin/awk '{print $1}' "$request" 2>/dev/null)
+        case "$t" in ""|*[!0-9]*) return 1;; esac
+        [ $(( $(/bin/date +%s) - t )) -lt 600 ]
+    }
     disabled && held=1
-    trap '[ "$held" = 1 ] && /usr/bin/pmset -a disablesleep 0; exit 0' INT TERM HUP
+    trap 'unschedule; [ "$held" = 1 ] && /usr/bin/pmset -a disablesleep 0; exit 0' INT TERM HUP
     while :; do
+        now=$(/bin/date +%s)
+        if [ $((now - last)) -gt 30 ] && [ -n "$topic" ] && [ -e "$remote" ]; then
+            log "woke after $((now - last))s asleep"
+            fresh=6
+            /usr/bin/caffeinate -i -t 30 >/dev/null 2>&1 &
+        fi
+        last=$now
+        if [ -n "$topic" ] && [ -e "$remote" ]; then
+            schedule
+            if [ "$fresh" -gt 0 ] || [ "$quiet" -ge 6 ]; then
+                quiet=0
+                if poll; then fresh=0; else [ "$fresh" -gt 0 ] && fresh=$((fresh - 1)); fi
+            else
+                quiet=$((quiet + 1))
+            fi
+        elif [ -n "$sched" ]; then
+            unschedule
+        fi
         want=0
-        if [ -e "$flag" ]; then
+        if [ -e "$flag" ] || requested; then
             if /usr/bin/pgrep -u "$uid" -x Awake >/dev/null; then gone=0; else gone=$((gone + 5)); fi
             [ "$gone" -lt 30 ] && want=1
             batt=$(/usr/bin/pmset -g batt)
@@ -186,7 +302,7 @@ final class Keeper {
     nonisolated private static func helperPlist() -> Data {
         let plist: [String: Any] = [
             "Label": helperLabel,
-            "ProgramArguments": ["/bin/sh", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery)],
+            "ProgramArguments": ["/bin/sh", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), wakeTopic ?? "", remoteFlag.path],
             "RunAtLoad": true,
             "KeepAlive": true,
         ]
@@ -215,7 +331,7 @@ final class Keeper {
             "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
             "/bin/launchctl bootstrap system \(shellQuote(helperPlistPath))",
         ].joined(separator: " && ")
-        return runAsAdmin(command, prompt: "Awake needs your password once to keep the Mac awake with the lid closed, also after a restart.") && helperIsInstalled()
+        return runAsAdmin(command, prompt: "Awake needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart.") && helperIsInstalled()
     }
 
     // Lid guards from earlier versions of Awake used one file each.
