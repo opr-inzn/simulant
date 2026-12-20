@@ -20,7 +20,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let monitor = Monitor()
-        let keeper = Keeper(agentsWork: { monitor.threads.contains { $0.state == .working } })
+        // Agents paused for heat continue once the Mac is cool. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
+        let keeper = Keeper(agentsWork: {
+            monitor.isPaused || monitor.threads.contains { $0.state == .working || ($0.source == .claudeCode && $0.state == .waiting) }
+        })
         status = StatusController(keeper: keeper, monitor: monitor)
     }
 }

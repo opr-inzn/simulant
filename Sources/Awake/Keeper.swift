@@ -57,17 +57,23 @@ final class Keeper {
         } else if let mode = UserDefaults.standard.string(forKey: "lidMode") {
             // A lid mode menu of an earlier version. Its "Always stay awake" is gone, so it becomes the agent mode.
             lidForAgents = mode != "sleep"
+        } else if let agentLid = UserDefaults.standard.object(forKey: "agentLid") as? Bool {
+            // The agent switch of an earlier version, next to the lid switch that made an empty file.
+            lidForAgents = agentLid || flag != nil
         } else {
             // Without the helper this would ask for the password at launch, so a new Mac starts with the lid closed meaning sleep.
-            lidForAgents = flag != nil || installed || UserDefaults.standard.bool(forKey: "agentLid")
+            lidForAgents = flag != nil || installed
         }
         UserDefaults.standard.set(lidForAgents, forKey: "lidForAgents")
-        UserDefaults.standard.removeObject(forKey: "lidMode")
-        UserDefaults.standard.removeObject(forKey: "agentLid")
+        for key in ["lidMode", "agentLid", "lastWakeRequest"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
         // Awake restarted while agent lid mode was on, so the agents get the usual time to show up again.
         if flag == Self.agentsMark { lastWork = Date() }
         flagMade = installed && flag != nil
-        holding = flagMade || Self.wakeLinkIsRecent()
+        holding = flagMade || Self.wakeLinkHolds()
+        // Awake may have quit after the Mac stopped holding but before it slept, so the first tick checks the lid.
+        sleepsWhenFree = !holding
         wakesRemotely = installed && Self.wakeTopic != nil && FileManager.default.fileExists(atPath: Self.remoteFlag.path)
         sleepLeftOff = !holding && Self.sleepIsDisabled()
         if UserDefaults.standard.bool(forKey: "isAwake") {
@@ -93,6 +99,7 @@ final class Keeper {
             Task { @MainActor in self?.internetOK = ok }
         }
         internetMonitor.start(queue: .main)
+        watchAgents()
 
         Task { [weak self] in
             while true {
@@ -120,7 +127,7 @@ final class Keeper {
         UserDefaults.standard.set(on, forKey: "isAwake")
     }
 
-    // Lid mode is a file the root helper watches, so it lasts through updates and restarts. Only installing the helper asks for the password.
+    // Agent lid mode works through a file the root helper watches, so it lasts through updates and restarts. Only installing the helper asks for the password.
     func setLidForAgents(_ on: Bool) {
         guard !isAsking else { return }
         lidNote = nil
@@ -133,10 +140,27 @@ final class Keeper {
             guard let self else { return }
             if installed {
                 self.saveLidForAgents(true)
+                // Installing the helper at launch also starts Wake from iPhone if its file is there.
+                self.wakesRemotely = Self.wakeTopic != nil && FileManager.default.fileExists(atPath: Self.remoteFlag.path)
             } else {
+                // Saved off as well, or every launch asks for the password again.
+                self.saveLidForAgents(false)
                 self.lidNote = "Lid mode could not start."
             }
             self.updateLid()
+        }
+    }
+
+    // An agent that starts should turn lid mode on right away, not at the next tick, because the lid may close soon after.
+    private func watchAgents() {
+        withObservationTracking {
+            _ = agentsWork()
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.lidForAgents, !self.flagMade, self.agentsWork() { self.updateLid() }
+                self.watchAgents()
+            }
         }
     }
 
@@ -151,34 +175,41 @@ final class Keeper {
         let now = Date()
         if agentsWork() { lastWork = now }
         let flag = Self.lidFlagText()
-        if flagMade, flag == nil {
-            // Only the helper removes the file on its own, when the battery reaches the limit.
-            flagMade = false
-            lidNote = "Lid mode paused: battery is low."
-        }
+        // The helper removes the file on its own when the battery reaches the limit.
+        if flag == nil { flagMade = false }
         let wanted = lidForAgents && now.timeIntervalSince(lastWork) < Self.agentGrace ? Self.agentsMark : nil
+        var batteryLow = false
         if let wanted {
             if flag == wanted {
                 flagMade = true
-            } else if flag != nil || (Self.helperIsInstalled() && !Self.batteryIsLow()),
-                      FileManager.default.createFile(atPath: Self.lidFlag.path, contents: Data(wanted.utf8)) {
-                flagMade = true
-                lidNote = nil
+            } else if Self.helperIsInstalled() {
+                if Self.batteryIsLow() {
+                    batteryLow = true
+                } else if FileManager.default.createFile(atPath: Self.lidFlag.path, contents: Data(wanted.utf8)) {
+                    flagMade = true
+                }
             }
         } else if flag != nil {
             try? FileManager.default.removeItem(at: Self.lidFlag)
             flagMade = false
         }
-        let holds = flagMade || Self.wakeLinkIsRecent()
-        if holding, !holds { sleepsWhenFree = Self.lidIsClosed() }
+        if batteryLow {
+            lidNote = Self.lowBatteryNote
+        } else if lidNote == Self.lowBatteryNote {
+            lidNote = nil
+        }
+        let holds = flagMade || Self.wakeLinkHolds()
+        if holding, !holds { sleepsWhenFree = true }
         if holds { sleepsWhenFree = false }
         holding = holds
-        // The helper turns sleep back on within 5 seconds. A Mac with its lid closed then sleeps right away.
+        // The helper turns sleep back on within 5 seconds. A Mac whose closed lid would put it to sleep then sleeps right away.
         if sleepsWhenFree, !Self.sleepIsDisabled() {
             sleepsWhenFree = false
-            if Self.lidIsClosed() { run("/usr/bin/pmset", ["sleepnow"]) }
+            if Self.closedLidSleeps() { run("/usr/bin/pmset", ["sleepnow"]) }
         }
     }
+
+    private static let lowBatteryNote = "Lid mode paused: battery is low."
 
     // The sleeping Mac wakes every 5 minutes and asks ntfy.sh whether the wake link was opened. If it was, the helper keeps the Mac awake for 10 minutes so an agent can start. After that the lid mode decides again.
     func setWakesRemotely(_ on: Bool) {
@@ -232,7 +263,7 @@ final class Keeper {
         if sleepLeftOff {
             sleepLeftOff = !holding && Self.sleepIsDisabled()
         }
-        if fixesWifi, isAwake, !wifiOK, !internetOK, let since = wifiLostSince,
+        if fixesWifi, isAwake || holding, !wifiOK, !internetOK, let since = wifiLostSince,
            Date().timeIntervalSince(since) > 60, Date().timeIntervalSince(lastWifiFix) > 300 {
             lastWifiFix = Date()
             Task.detached { await Self.restartWifi() }
@@ -256,11 +287,12 @@ final class Keeper {
         UserDefaults.standard.string(forKey: "wakeTopic").flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    // The helper keeps the Mac awake for 10 minutes after it saw the wake link opened, the same test as its requested().
-    nonisolated private static func wakeLinkIsRecent() -> Bool {
+    // The helper keeps the Mac awake for 10 minutes after it saw the wake link opened, the same test as its requested(), unless the battery is low.
+    nonisolated private static func wakeLinkHolds() -> Bool {
         guard let text = try? String(contentsOfFile: wakeRequestPath, encoding: .utf8),
-              let first = text.split(separator: " ").first, let time = TimeInterval(first) else { return false }
-        return Date().timeIntervalSince1970 - time < 600
+              let first = text.split(separator: " ").first, let time = TimeInterval(first),
+              Date().timeIntervalSince1970 - time < 600 else { return false }
+        return !batteryIsLow()
     }
 
     // Runs as root from launchd, also after a restart.
@@ -400,17 +432,20 @@ final class Keeper {
         return runStatus("/usr/bin/osascript", ["-e", source]) == 0
     }
 
-    // nil when there is no lid mode file.
+    // nil when there is no lid mode file. One read, so the helper removing it in between cannot make it look empty.
     nonisolated private static func lidFlagText() -> String? {
-        guard FileManager.default.fileExists(atPath: lidFlag.path) else { return nil }
-        return (try? String(contentsOf: lidFlag, encoding: .utf8)) ?? ""
+        (try? Data(contentsOf: lidFlag)).map { String(decoding: $0, as: UTF8.self) }
     }
 
-    nonisolated private static func lidIsClosed() -> Bool {
+    // The lid is closed and that would put the Mac to sleep. With an external display on power, a closed lid does not, so the Mac is in use.
+    nonisolated private static func closedLidSleeps() -> Bool {
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard root != 0 else { return false }
         defer { IOObjectRelease(root) }
-        return IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
+        func flag(_ key: String) -> Bool {
+            IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
+        }
+        return flag("AppleClamshellState") && flag("AppleClamshellCausesSleep")
     }
 
     // The same test the helper makes, so agent lid mode does not start only for the helper to stop it.
