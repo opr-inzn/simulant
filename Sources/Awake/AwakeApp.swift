@@ -104,7 +104,7 @@ struct Panel: View {
     }
 
     private func header(_ title: String, _ count: Int?) -> some View {
-        Text(count.map { "\(title) · \($0)" } ?? title)
+        Text(count.map { "\(title) (\($0))" } ?? title)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
             .padding(.bottom, 8)
@@ -115,7 +115,7 @@ struct Panel: View {
             isOpen.wrappedValue.toggle()
         } label: {
             HStack(spacing: 5) {
-                Text(count.map { "\(title) · \($0)" } ?? title)
+                Text(count.map { "\(title) (\($0))" } ?? title)
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
                     .rotationEffect(.degrees(isOpen.wrappedValue ? 90 : 0))
@@ -311,7 +311,7 @@ struct ActiveRow: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Text([status, thread.providerName, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([status, thread.projectName, thread.providerName].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11))
                     .lineLimit(1)
                     .foregroundStyle(.secondary)
@@ -322,8 +322,8 @@ struct ActiveRow: View {
     }
 
     private var status: String {
-        if isPaused, thread.state == .working { return "Paused for heat" }
-        return thread.state == .waiting ? "Waiting" : "Working"
+        if thread.state == .waiting { return "Waiting" }
+        return isPaused ? "Paused for heat" : ""
     }
 }
 
@@ -346,7 +346,7 @@ struct DoneRow: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Text([thread.state == .stopped ? "Stopped" : "", thread.providerName, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([thread.state == .stopped ? "Stopped" : "", thread.projectName, thread.providerName].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11))
                     .lineLimit(1)
                     .foregroundStyle(.secondary)

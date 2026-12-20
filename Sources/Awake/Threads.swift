@@ -68,7 +68,9 @@ enum ThreadScanner {
           EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q
                  WHERE q.thread_id = r.thread_id AND q.status NOT IN ('resolved', 'cancelled')),
           p.workspace_root,
-          COALESCE(r.provider_instance_id, r.provider)
+          COALESCE(r.provider_instance_id, r.provider),
+          EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads pt, json_each(pt.payload_json, '$.pendingBackgroundTasks') b
+                 WHERE pt.thread_id = r.thread_id AND json_valid(pt.payload_json) AND json_extract(b.value, '$.awaited') = 1)
         FROM latest l
         JOIN orchestration_v2_projection_runs r ON r.thread_id = l.thread_id AND r.ordinal = l.ordinal
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -84,13 +86,17 @@ enum ThreadScanner {
             guard let id = row[0], let status = row[2], let started = row[3].flatMap(parseDate) else { continue }
             let ordinal = Int(row[5] ?? "") ?? 0
             if let known = latest[id], known.ordinal >= ordinal { continue }
-            let state: ThreadState = switch status {
+            var state: ThreadState = switch status {
             case "waiting": .waiting
             case "queued", "preparing", "starting", "running": row[6] == "1" ? .waiting : .working
             case "completed": .done
             default: .stopped
             }
-            let since = state.isActive ? started : (row[4].flatMap(parseDate) ?? started)
+            // An agent that ended its turn to wait on a background command, such as a long build, is still working:
+            // T3 Code wakes it with a new run when the command ends. Past two hours, Claude Code has stopped the command.
+            let ended = row[4].flatMap(parseDate) ?? started
+            if !state.isActive, row[9] == "1", Date().timeIntervalSince(ended) < 2 * 3600 { state = .working }
+            let since = state.isActive ? started : ended
             let instance = row[8] ?? ""
             let provider = providers[instance] ?? (name: t3DriverName(instance), driver: instance)
             latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver))
