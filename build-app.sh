@@ -1,6 +1,7 @@
 #!/bin/sh
 # Usage: ./build-app.sh
-# Builds build/Awake.app from the Swift package.
+# Builds build/Awake.app from the Swift package, copies it to /Applications,
+# and opens it again if it was running.
 set -e
 cd "$(dirname "$0")"
 swift build -c release
@@ -26,3 +27,20 @@ cat > "$app/Contents/Info.plist" <<'EOF'
 EOF
 codesign --force --sign - "$app"
 echo "Built $app"
+
+dest=/Applications/Awake.app
+was_running=0
+if pgrep -xq Awake; then
+    was_running=1
+    osascript -e 'quit app id "local.awake"' >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -xq Awake || break; sleep 0.5; done
+    pkill -x Awake || true
+    while pgrep -xq Awake; do sleep 0.2; done
+fi
+rm -rf "$dest"
+ditto "$app" "$dest"
+echo "Copied to $dest"
+if [ "$was_running" = 1 ]; then
+    open "$dest"
+    echo "Opened $dest"
+fi
