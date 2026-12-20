@@ -19,7 +19,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var status: StatusController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        status = StatusController(keeper: Keeper(), monitor: Monitor())
+        let monitor = Monitor()
+        let keeper = Keeper(agentsWork: { monitor.threads.contains { $0.state == .working } })
+        status = StatusController(keeper: keeper, monitor: monitor)
     }
 }
 
@@ -127,8 +129,9 @@ struct Panel: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
             SwitchRow("Stay awake", isOn: Binding(get: { keeper.isAwake }, set: { keeper.setAwake($0) }))
-            SwitchRow("Stay awake with the lid closed", isOn: Binding(get: { keeper.lidClosedOK }, set: { keeper.setLidClosed($0) }))
+            SwitchRow("Lid closed while agents work", isOn: Binding(get: { keeper.lidForAgents }, set: { keeper.setLidForAgents($0) }))
                 .disabled(keeper.isAsking)
+                .help("With the lid closed, the Mac stays awake while an agent works and sleeps 2 minutes after the last one finishes. Off, it sleeps when the lid closes. It also sleeps at \(Keeper.lowBattery)% battery.")
             if let lidNote = keeper.lidNote {
                 note(lidNote)
             }
