@@ -171,23 +171,26 @@ final class KeyPanel: NSPanel {
 enum MenuBarIcon {
     static let image: NSImage = {
         let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
-            let center = CGPoint(x: rect.midX, y: rect.midY + 0.6)
+            // Same proportions as the app icon: long arms, small rings, every hole the same size.
+            let reach = 7.0, ringRadius = 1.3, ringWidth = 1.0, hubHalf = 1.9, hole = ringRadius - ringWidth / 2
+            let center = CGPoint(x: rect.midX, y: rect.midY + 0.64)
             NSColor.black.set()
             for degrees in [125.0, 55.0, 192.0, -12.0, -90.0] {
                 let angle = degrees * .pi / 180
-                let end = CGPoint(x: center.x + 6.6 * cos(angle), y: center.y + 6.6 * sin(angle))
+                let end = CGPoint(x: center.x + reach * cos(angle), y: center.y + reach * sin(angle))
                 let arm = NSBezierPath()
-                arm.move(to: CGPoint(x: center.x + 2.6 * cos(angle), y: center.y + 2.6 * sin(angle)))
-                arm.line(to: CGPoint(x: center.x + 4.9 * cos(angle), y: center.y + 4.9 * sin(angle)))
-                arm.lineWidth = 1.4
-                arm.lineCapStyle = .round
+                // Starts inside the hub but clear of its hole, ends at the ring's outer edge.
+                arm.move(to: CGPoint(x: center.x + 1.4 * cos(angle), y: center.y + 1.4 * sin(angle)))
+                arm.line(to: CGPoint(x: center.x + (reach - ringRadius) * cos(angle), y: center.y + (reach - ringRadius) * sin(angle)))
+                arm.lineWidth = 1.1
+                arm.lineCapStyle = .butt
                 arm.stroke()
-                let tip = NSBezierPath(ovalIn: NSRect(x: end.x - 1.7, y: end.y - 1.7, width: 3.4, height: 3.4))
-                tip.lineWidth = 1.2
+                let tip = NSBezierPath(ovalIn: NSRect(x: end.x - ringRadius, y: end.y - ringRadius, width: ringRadius * 2, height: ringRadius * 2))
+                tip.lineWidth = ringWidth
                 tip.stroke()
             }
-            let hub = NSBezierPath(rect: NSRect(x: center.x - 2.6, y: center.y - 2.6, width: 5.2, height: 5.2))
-            hub.append(NSBezierPath(ovalIn: NSRect(x: center.x - 1.4, y: center.y - 1.4, width: 2.8, height: 2.8)))
+            let hub = NSBezierPath(rect: NSRect(x: center.x - hubHalf, y: center.y - hubHalf, width: hubHalf * 2, height: hubHalf * 2))
+            hub.append(NSBezierPath(ovalIn: NSRect(x: center.x - hole, y: center.y - hole, width: hole * 2, height: hole * 2)))
             hub.windingRule = .evenOdd
             hub.fill()
             return true
