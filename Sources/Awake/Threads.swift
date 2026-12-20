@@ -29,11 +29,12 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     let since: Date
     let project: String
     var provider = ""
+    var driver = ""
 
     var projectName: String { (project as NSString).lastPathComponent }
 
     func with(state: ThreadState, since: Date) -> AgentThread {
-        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider)
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, driver: driver)
     }
 }
 
@@ -84,20 +85,24 @@ enum ThreadScanner {
             default: .stopped
             }
             let since = state.isActive ? started : (row[4].flatMap(parseDate) ?? started)
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: row[8].map { providers[$0] ?? t3DriverName($0) } ?? ""))
+            let instance = row[8] ?? ""
+            let provider = providers[instance] ?? (name: t3DriverName(instance), driver: instance)
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver))
         }
         return latest.values.map(\.thread)
     }
 
     // T3 Code names each provider instance in its settings; an instance without a name shows its driver's name, as T3 Code does.
-    private static func t3ProviderNames() -> [String: String] {
+    // The driver is kept for the icon color, with an ACP agent's instance id standing in for its driver so Mistral Vibe stays apart from other ACP agents.
+    private static func t3ProviderNames() -> [String: (name: String, driver: String)] {
         let url = home.appending(path: ".t3/userdata/settings.json")
         guard let data = try? Data(contentsOf: url),
               let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let instances = settings["providerInstances"] as? [String: [String: Any]] else { return [:] }
         return instances.reduce(into: [:]) { names, entry in
             let name = (entry.value["displayName"] as? String)?.trimmingCharacters(in: .whitespaces)
-            names[entry.key] = name?.isEmpty == false ? name : t3DriverName(entry.value["driver"] as? String ?? entry.key)
+            let driver = entry.value["driver"] as? String ?? entry.key
+            names[entry.key] = (name?.isEmpty == false ? name! : t3DriverName(driver), driver == "acpRegistry" ? entry.key : driver)
         }
     }
 
