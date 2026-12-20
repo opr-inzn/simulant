@@ -1,5 +1,10 @@
 import SwiftUI
 
+extension EnvironmentValues {
+    // The panel is kept when hidden, so animations stop while it is not on screen.
+    @Entry var panelIsShown = true
+}
+
 enum IconMotion {
     case none, spark, pulse
 }
@@ -8,6 +13,7 @@ struct TaskIcon: View {
     let seed: String
     let color: Color
     var motion: IconMotion = .none
+    @Environment(\.panelIsShown) private var panelIsShown
 
     private static let size: CGFloat = 22
     private static let margin: CGFloat = 5
@@ -17,7 +23,7 @@ struct TaskIcon: View {
             if motion == .none {
                 canvas(time: nil)
             } else {
-                TimelineView(.animation(minimumInterval: 1 / 30)) { context in
+                TimelineView(.animation(minimumInterval: 1 / 30, paused: !panelIsShown)) { context in
                     canvas(time: context.date.timeIntervalSinceReferenceDate)
                 }
             }

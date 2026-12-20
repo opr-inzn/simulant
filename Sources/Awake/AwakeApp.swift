@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct Panel: View {
     let keeper: Keeper
     let monitor: Monitor
+    var isShown = true
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
     @AppStorage("showsDone") private var showsDone = true
     @AppStorage("showsSettings") private var showsSettings = true
@@ -79,7 +80,10 @@ struct Panel: View {
         }
         .padding(18)
         .frame(width: 340)
-        .onAppear { opensAtLogin = SMAppService.mainApp.status == .enabled }
+        .environment(\.panelIsShown, isShown)
+        .onReceive(NotificationCenter.default.publisher(for: .awakePanelWillOpen)) { _ in
+            opensAtLogin = SMAppService.mainApp.status == .enabled
+        }
     }
 
     private func header(_ title: String, _ count: Int?) -> some View {

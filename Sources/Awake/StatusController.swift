@@ -11,7 +11,7 @@ final class StatusController: NSObject {
     private var host: NSHostingController<Panel>?
     private var sizeObservation: NSKeyValueObservation?
     private var outsideClicks: Any?
-    private var closedAt = Date.distantPast
+    private var isOpen = false
     private var top: CGFloat = 0
     private var left: CGFloat = 0
     private var bottomLimit: CGFloat = 0
@@ -26,8 +26,11 @@ final class StatusController: NSObject {
         super.init()
         item.button?.target = self
         item.button?.action = #selector(toggle)
+        // Open on press like a menu does. On release the button would only drop its pressed look while the panel is still being built.
+        item.button?.sendAction(on: [.leftMouseDown])
         item.button?.imagePosition = .imageLeading
         updateButton()
+        makePanel()
     }
 
     private func updateButton() {
@@ -40,22 +43,30 @@ final class StatusController: NSObject {
             }
             let count = monitor.active.count
             item.button?.title = count > 0 ? " \(count)" : ""
+            item.button?.highlight(isOpen)
         } onChange: { [weak self] in
             Task { @MainActor in self?.updateButton() }
         }
     }
 
     @objc private func toggle() {
-        if panel != nil {
+        if isOpen {
             close()
-        } else if Date().timeIntervalSince(closedAt) > 0.3 {
+        } else {
             open()
+        }
+        // The button clears its highlight when the click ends, so set it once the click is over.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.item.button?.highlight(self.isOpen)
+            }
         }
     }
 
-    private func open() {
-        guard let button = item.button, let buttonWindow = button.window, let screen = buttonWindow.screen else { return }
-        let host = NSHostingController(rootView: Panel(keeper: keeper, monitor: monitor))
+    // The panel is built once and kept, so a click only has to show it. Building the SwiftUI view on each click took about 130 ms.
+    private func makePanel() {
+        let host = NSHostingController(rootView: Panel(keeper: keeper, monitor: monitor, isShown: false))
         host.sizingOptions = .preferredContentSize
 
         let background = NSVisualEffectView()
@@ -69,7 +80,7 @@ final class StatusController: NSObject {
         host.view.autoresizingMask = [.width, .height]
         background.addSubview(host.view)
 
-        let panel = KeyPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let panel = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 400), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -80,24 +91,47 @@ final class StatusController: NSObject {
         panel.contentView = background
         panel.onCancel = { [weak self] in self?.close() }
 
+        self.host = host
+        self.panel = panel
+        host.view.frame = NSRect(x: 0, y: 0, width: Self.width, height: 400)
+        sizeObservation = host.observe(\.preferredContentSize, options: [.new]) { [weak self] controller, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isOpen else { return }
+                self.place(controller.preferredContentSize)
+            }
+        }
+    }
+
+    private func open() {
+        guard let button = item.button, let buttonWindow = button.window, let screen = buttonWindow.screen else { return }
+        if panel == nil { makePanel() }
+        guard let panel, let host else { return }
+        NotificationCenter.default.post(name: .awakePanelWillOpen, object: nil)
+
         let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         top = min(buttonFrame.minY, screen.visibleFrame.maxY) - Self.gap
         left = min(max(buttonFrame.midX - Self.width / 2, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - Self.width - 8)
         bottomLimit = screen.visibleFrame.minY + 8
-        self.host = host
-        self.panel = panel
-        host.view.frame = NSRect(x: 0, y: 0, width: Self.width, height: 400)
-        let fitted = host.sizeThatFits(in: NSSize(width: Self.width, height: 10_000))
-        place(fitted.height > 0 ? fitted : NSSize(width: Self.width, height: 600))
-        sizeObservation = host.observe(\.preferredContentSize, options: [.new]) { [weak self] controller, _ in
-            MainActor.assumeIsolated { self?.place(controller.preferredContentSize) }
-        }
+        isOpen = true
+        host.rootView = Panel(keeper: keeper, monitor: monitor, isShown: true)
+        let size = host.preferredContentSize
+        place(size.height > 0 ? size : host.sizeThatFits(in: NSSize(width: Self.width, height: 10_000)))
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
 
+        // Since macOS 26 Control Centre draws the menu bar items, so a click on Awake's own icon can arrive here too. The button's action handles that click.
         outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor in self?.close() }
+            let location = NSEvent.mouseLocation
+            Task { @MainActor in
+                guard let self, !self.isOnButton(location) else { return }
+                self.close()
+            }
         }
+    }
+
+    private func isOnButton(_ point: NSPoint) -> Bool {
+        guard let button = item.button, let window = button.window else { return false }
+        return window.convertToScreen(button.convert(button.bounds, to: nil)).contains(point)
     }
 
     private func place(_ size: CGSize) {
@@ -109,17 +143,18 @@ final class StatusController: NSObject {
     }
 
     private func close() {
-        guard let panel else { return }
+        guard isOpen else { return }
+        isOpen = false
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
-        sizeObservation = nil
-        panel.orderOut(nil)
-        panel.contentView = nil
-        self.panel = nil
-        host = nil
+        panel?.orderOut(nil)
+        host?.rootView = Panel(keeper: keeper, monitor: monitor, isShown: false)
         item.button?.highlight(false)
-        closedAt = Date()
     }
+}
+
+extension Notification.Name {
+    static let awakePanelWillOpen = Notification.Name("awakePanelWillOpen")
 }
 
 final class KeyPanel: NSPanel {
