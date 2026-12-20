@@ -200,23 +200,24 @@ struct ActiveRow: View {
     let isPaused: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: .center, spacing: 11) {
             TaskIcon(seed: thread.iconSeed, color: iconColor(thread.state, isPaused: isPaused), motion: isPaused ? .none : thread.state == .working ? .spark : .pulse)
-                .padding(.top, 0)
             VStack(alignment: .leading, spacing: 2) {
-                Text(thread.title)
-                    .font(.system(size: 13))
-                    .lineLimit(1)
-                    .help(thread.title)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(thread.title)
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                        .help(thread.title)
+                    Spacer(minLength: 0)
+                    Text(elapsed(Int(now.timeIntervalSince(thread.since))))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
                 Text([status, thread.source.rawValue, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 8)
-            Text(elapsed(Int(now.timeIntervalSince(thread.since))))
-                .font(.system(size: 12))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
         }
         .contentShape(Rectangle())
         .onTapGesture { open(thread.source) }
@@ -233,23 +234,24 @@ struct DoneRow: View {
     let now: Date
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: .center, spacing: 11) {
             TaskIcon(seed: thread.iconSeed, color: iconColor(thread.state, isPaused: false))
-                .padding(.top, 0)
             VStack(alignment: .leading, spacing: 2) {
-                Text(thread.title)
-                    .font(.system(size: 13))
-                    .lineLimit(1)
-                    .help(thread.title)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(thread.title)
+                        .font(.system(size: 13))
+                        .lineLimit(1)
+                        .help(thread.title)
+                    Spacer(minLength: 0)
+                    Text(ago(Int(now.timeIntervalSince(thread.since))))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
                 Text([thread.state == .stopped ? "Stopped" : "", thread.source.rawValue, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
-            Spacer(minLength: 8)
-            Text(ago(Int(now.timeIntervalSince(thread.since))))
-                .font(.system(size: 12))
-                .monospacedDigit()
-                .foregroundStyle(.secondary)
         }
         .contentShape(Rectangle())
         .onTapGesture { open(thread.source) }
