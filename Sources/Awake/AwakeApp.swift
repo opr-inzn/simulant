@@ -26,6 +26,8 @@ struct Panel: View {
     let keeper: Keeper
     let monitor: Monitor
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
+    @AppStorage("showsDone") private var showsDone = true
+    @AppStorage("showsSettings") private var showsSettings = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -54,7 +56,8 @@ struct Panel: View {
 
             if !monitor.done.isEmpty {
                 Divider().padding(.vertical, 14)
-                header("Done", monitor.done.count)
+                foldingHeader("Done", monitor.done.count, isOpen: $showsDone)
+                if showsDone {
                 VStack(alignment: .leading, spacing: 12) {
                     TimelineView(.periodic(from: .now, by: 30)) { context in
                         VStack(alignment: .leading, spacing: 12) {
@@ -65,36 +68,14 @@ struct Panel: View {
                     }
                 }
                 .padding(.vertical, 6)
-            }
-
-            if !monitor.apps.isEmpty {
-                Divider().padding(.vertical, 14)
-                header("Apps", nil)
-                HStack(spacing: 16) {
-                    ForEach(monitor.apps) { app in
-                        HStack(spacing: 6) {
-                            if app.isOpen {
-                                Circle()
-                                    .fill(app.isBusy ? Color.green : Color.primary.opacity(0.7))
-                                    .frame(width: 7, height: 7)
-                            } else {
-                                Circle()
-                                    .strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1)
-                                    .frame(width: 7, height: 7)
-                            }
-                            Text(app.name)
-                                .foregroundStyle(app.isOpen ? .primary : .secondary)
-                        }
-                        .help(app.isBusy ? "Open and busy" : app.isOpen ? "Open" : "Closed")
-                    }
                 }
-                .font(.system(size: 12))
-                .padding(.top, 2)
             }
 
             Divider().padding(.vertical, 14)
-            header("Settings", nil)
-            controls
+            foldingHeader("Settings", nil, isOpen: $showsSettings)
+            if showsSettings {
+                controls
+            }
         }
         .padding(18)
         .frame(width: 340)
@@ -108,6 +89,25 @@ struct Panel: View {
             .padding(.bottom, 8)
     }
 
+    private func foldingHeader(_ title: String, _ count: Int?, isOpen: Binding<Bool>) -> some View {
+        Button {
+            isOpen.wrappedValue.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Text(count.map { "\(title) · \($0)" } ?? title)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(isOpen.wrappedValue ? 90 : 0))
+                Spacer()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, isOpen.wrappedValue ? 8 : 0)
+    }
+
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
             SwitchRow("Stay awake", isOn: Binding(get: { keeper.isAwake }, set: { keeper.setAwake($0) }))
@@ -116,16 +116,19 @@ struct Panel: View {
             if let lidNote = keeper.lidNote {
                 note(lidNote)
             }
-            SwitchRow("Turn Wi-Fi off and on when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
+            SwitchRow("Reconnect Wi-Fi when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
             SwitchRow("Pause agents when hot", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
             if monitor.pausesWhenHot {
                 HStack(spacing: 4) {
                     Text("Battery limit")
                     Spacer()
-                    Stepper(value: Binding(get: { monitor.batteryLimit }, set: { monitor.batteryLimit = $0 }), in: 34...46, step: 1) {
-                        Text("\(monitor.batteryLimit) °C")
-                            .monospacedDigit()
+                    Picker("Battery limit", selection: Binding(get: { monitor.batteryLimit }, set: { monitor.batteryLimit = $0 })) {
+                        ForEach(Set([35, 38, 40, 42, 45, monitor.batteryLimit]).sorted(), id: \.self) { limit in
+                            Text("\(limit) °C").tag(limit)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                     .fixedSize()
                 }
                 .padding(.leading, 14)

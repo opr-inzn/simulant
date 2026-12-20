@@ -17,7 +17,7 @@ final class StatusController: NSObject {
     private var bottomLimit: CGFloat = 0
 
     private static let width: CGFloat = 340
-    private static let gap: CGFloat = 5
+    private static let gap: CGFloat = 1
     private static let radius: CGFloat = 14
 
     init(keeper: Keeper, monitor: Monitor) {
@@ -32,10 +32,12 @@ final class StatusController: NSObject {
 
     private func updateButton() {
         withObservationTracking {
-            let symbol = keeper.sleepLeftOff ? "exclamationmark.triangle"
-                : monitor.isPaused ? "thermometer.high"
-                : keeper.isAwake ? "point.3.filled.connected.trianglepath.dotted" : "point.3.connected.trianglepath.dotted"
-            item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Awake")
+            if let warning = keeper.sleepLeftOff ? "exclamationmark.triangle" : monitor.isPaused ? "thermometer.high" : nil {
+                item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "Awake")?
+                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular, scale: .large))
+            } else {
+                item.button?.image = MenuBarIcon.image
+            }
             let count = monitor.active.count
             item.button?.title = count > 0 ? " \(count)" : ""
         } onChange: { [weak self] in
@@ -130,4 +132,29 @@ final class KeyPanel: NSPanel {
     }
 }
 
-
+enum MenuBarIcon {
+    static let image: NSImage = {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+            let center = CGPoint(x: rect.midX, y: rect.midY + 0.6)
+            NSColor.black.set()
+            for degrees in [125.0, 55.0, 192.0, -12.0, -90.0] {
+                let angle = degrees * .pi / 180
+                let end = CGPoint(x: center.x + 6.6 * cos(angle), y: center.y + 6.6 * sin(angle))
+                let arm = NSBezierPath()
+                arm.move(to: center)
+                arm.line(to: CGPoint(x: center.x + 4.9 * cos(angle), y: center.y + 4.9 * sin(angle)))
+                arm.lineWidth = 1.4
+                arm.lineCapStyle = .round
+                arm.stroke()
+                let tip = NSBezierPath(ovalIn: NSRect(x: end.x - 1.7, y: end.y - 1.7, width: 3.4, height: 3.4))
+                tip.lineWidth = 1.2
+                tip.stroke()
+            }
+            NSBezierPath(ovalIn: NSRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4)).fill()
+            return true
+        }
+        image.isTemplate = true
+        image.accessibilityDescription = "Awake"
+        return image
+    }()
+}

@@ -3,19 +3,9 @@ import IOKit
 import Observation
 import UserNotifications
 
-struct ChatApp: Identifiable, Sendable {
-    let name: String
-    let bundlePath: String
-    var isOpen = false
-    var isBusy = false
-
-    var id: String { name }
-}
-
 @MainActor @Observable
 final class Monitor {
     private(set) var threads: [AgentThread] = []
-    private(set) var apps: [ChatApp] = []
     private(set) var thermal = ProcessInfo.processInfo.thermalState
     private(set) var batteryC: Double?
     private(set) var stopped: [StoppedProc] = []
@@ -37,23 +27,13 @@ final class Monitor {
     var done: [AgentThread] { Array(threads.filter { !$0.state.isActive }.sorted { $0.since > $1.since }.prefix(6)) }
 
     private var coolSince: Date?
-    private var lastCPU: [pid_t: UInt64] = [:]
-    private var lastTick = Date()
     private let stoppedURL: URL = {
         let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Awake")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appending(path: "paused.json")
     }()
 
-    private static let chatApps: [(name: String, bundleIDs: [String])] = [
-        ("Claude", ["com.anthropic.claudefordesktop"]),
-        ("ChatGPT", ["com.openai.codex", "com.openai.chat"]),
-        ("Grok", ["com.anysphere.sand", "ai.x.grok"]),
-        ("Muse", []),
-    ]
-
     init() {
-        apps = Self.installedChatApps()
         if let data = try? Data(contentsOf: stoppedURL), let leftovers = try? JSONDecoder().decode([StoppedProc].self, from: data) {
             stopped = leftovers
             resume(reason: nil)
@@ -74,11 +54,9 @@ final class Monitor {
 
     private func tick() async {
         let previous = threads
-        let (found, procs) = await Task.detached { (ThreadScanner.scan(previous: previous), Procs.all()) }.value
-        threads = found
+        threads = await Task.detached { ThreadScanner.scan(previous: previous) }.value
         thermal = ProcessInfo.processInfo.thermalState
         batteryC = Self.batteryTemperature()
-        updateApps(procs)
         checkHeat()
     }
 
@@ -166,34 +144,6 @@ final class Monitor {
         content.title = title
         content.body = body
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-    }
-
-    // MARK: Apps
-
-    private static func installedChatApps() -> [ChatApp] {
-        chatApps.compactMap { entry in
-            let url = entry.bundleIDs.lazy.compactMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) }.first
-                ?? ["/Applications", NSHomeDirectory() + "/Applications"].lazy.map { URL(fileURLWithPath: $0).appending(path: entry.name + ".app") }.first { FileManager.default.fileExists(atPath: $0.path) }
-            return url.map { ChatApp(name: entry.name, bundlePath: $0.path) }
-        }
-    }
-
-    private func updateApps(_ procs: [ProcInfo]) {
-        let seconds = max(Date().timeIntervalSince(lastTick), 1)
-        lastTick = Date()
-        var cpu: [pid_t: UInt64] = [:]
-        for index in apps.indices {
-            let prefix = apps[index].bundlePath + "/"
-            let mine = procs.filter { $0.path.hasPrefix(prefix) }
-            var used: UInt64 = 0
-            for proc in mine {
-                cpu[proc.pid] = proc.cpuNanos
-                if let before = lastCPU[proc.pid], proc.cpuNanos > before { used += proc.cpuNanos - before }
-            }
-            apps[index].isOpen = !mine.isEmpty
-            apps[index].isBusy = Double(used) / 1e9 / seconds > 0.15
-        }
-        lastCPU = cpu
     }
 }
 
