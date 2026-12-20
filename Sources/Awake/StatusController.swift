@@ -15,8 +15,6 @@ final class StatusController: NSObject {
     private var top: CGFloat = 0
     private var left: CGFloat = 0
     private var bottomLimit: CGFloat = 0
-    private var animation: Timer?
-    private var animationStart = Date()
 
     private static let width: CGFloat = 340
     private static let gap: CGFloat = 5
@@ -34,44 +32,15 @@ final class StatusController: NSObject {
 
     private func updateButton() {
         withObservationTracking {
-            let warning = keeper.sleepLeftOff ? "exclamationmark.triangle" : monitor.isPaused ? "thermometer.high" : nil
-            let working = warning == nil && monitor.active.contains { $0.state == .working }
-            if working {
-                startAnimation()
-            } else {
-                stopAnimation()
-                if let warning {
-                    item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "Awake")
-                } else {
-                    item.button?.image = MenuBarIcon.image(filled: keeper.isAwake, spark: nil)
-                }
-            }
+            let symbol = keeper.sleepLeftOff ? "exclamationmark.triangle"
+                : monitor.isPaused ? "thermometer.high"
+                : keeper.isAwake ? "point.3.filled.connected.trianglepath.dotted" : "point.3.connected.trianglepath.dotted"
+            item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Awake")
             let count = monitor.active.count
             item.button?.title = count > 0 ? " \(count)" : ""
         } onChange: { [weak self] in
             Task { @MainActor in self?.updateButton() }
         }
-    }
-
-    private func startAnimation() {
-        guard animation == nil else { return }
-        animationStart = Date()
-        let timer = Timer(timeInterval: 1.0 / 15, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.drawFrame() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        animation = timer
-        drawFrame()
-    }
-
-    private func stopAnimation() {
-        animation?.invalidate()
-        animation = nil
-    }
-
-    private func drawFrame() {
-        let elapsed = Date().timeIntervalSince(animationStart)
-        item.button?.image = MenuBarIcon.image(filled: keeper.isAwake, spark: elapsed / MenuBarIcon.period)
     }
 
     @objc private func toggle() {
@@ -162,71 +131,3 @@ final class KeyPanel: NSPanel {
 }
 
 
-enum MenuBarIcon {
-    static let period = 2.4
-    private static let size = NSSize(width: 18, height: 18)
-    private static let nodes = [CGPoint(x: 3.5, y: 13.5), CGPoint(x: 14.5, y: 13.5), CGPoint(x: 9, y: 3.5)]
-
-    static func image(filled: Bool, spark: Double?) -> NSImage {
-        let image = NSImage(size: size, flipped: false) { _ in
-            draw(filled: filled, spark: spark)
-            return true
-        }
-        image.isTemplate = true
-        image.accessibilityDescription = "Awake"
-        return image
-    }
-
-    private static func draw(filled: Bool, spark: Double?) {
-        let lineAlpha = spark == nil ? 1.0 : 0.55
-        NSColor.black.withAlphaComponent(lineAlpha).setStroke()
-        let top = NSBezierPath()
-        top.move(to: nodes[0])
-        top.line(to: nodes[1])
-        top.lineWidth = 1.2
-        top.setLineDash([1.2, 1.8], count: 2, phase: 0)
-        top.stroke()
-        let sides = NSBezierPath()
-        sides.move(to: nodes[0])
-        sides.line(to: nodes[2])
-        sides.line(to: nodes[1])
-        sides.lineWidth = 1.3
-        sides.lineJoinStyle = .round
-        sides.stroke()
-
-        for node in nodes {
-            let dot = NSBezierPath(ovalIn: NSRect(x: node.x - 2.4, y: node.y - 2.4, width: 4.8, height: 4.8))
-            NSColor.black.setFill()
-            NSColor.black.setStroke()
-            if filled {
-                dot.fill()
-            } else {
-                NSColor.black.withAlphaComponent(0).setFill()
-                dot.lineWidth = 1.2
-                dot.stroke()
-            }
-        }
-
-        guard let spark else { return }
-        let route = [nodes[0], nodes[2], nodes[1], nodes[0]]
-        let progress = spark - spark.rounded(.down)
-        let leg = min(Int(progress * 3), 2)
-        let local = progress * 3 - Double(leg)
-        let eased = local * local * (3 - 2 * local)
-        let from = route[leg], to = route[leg + 1]
-        let point = CGPoint(x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased)
-
-        let trail = NSBezierPath()
-        trail.move(to: from)
-        trail.line(to: point)
-        trail.lineWidth = 1.6
-        trail.lineCapStyle = .round
-        NSColor.black.setStroke()
-        trail.stroke()
-
-        NSColor.black.withAlphaComponent(0.3).setFill()
-        NSBezierPath(ovalIn: NSRect(x: point.x - 3.6, y: point.y - 3.6, width: 7.2, height: 7.2)).fill()
-        NSColor.black.setFill()
-        NSBezierPath(ovalIn: NSRect(x: point.x - 1.8, y: point.y - 1.8, width: 3.6, height: 3.6)).fill()
-    }
-}

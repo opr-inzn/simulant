@@ -113,9 +113,6 @@ struct Panel: View {
             SwitchRow("Stay awake", isOn: Binding(get: { keeper.isAwake }, set: { keeper.setAwake($0) }))
             SwitchRow("Stay awake with the lid closed", isOn: Binding(get: { keeper.lidClosedOK }, set: { keeper.setLidClosed($0) }))
                 .disabled(keeper.isAsking)
-            if keeper.lidClosedOK {
-                note("The Mac can sleep again at \(keeper.batteryLimit)% battery.")
-            }
             if let lidNote = keeper.lidNote {
                 note(lidNote)
             }
@@ -124,7 +121,6 @@ struct Panel: View {
             if monitor.pausesWhenHot {
                 HStack(spacing: 4) {
                     Text("Battery limit")
-                        .foregroundStyle(.secondary)
                     Spacer()
                     Stepper(value: Binding(get: { monitor.batteryLimit }, set: { monitor.batteryLimit = $0 }), in: 34...46, step: 1) {
                         Text("\(monitor.batteryLimit) °C")
