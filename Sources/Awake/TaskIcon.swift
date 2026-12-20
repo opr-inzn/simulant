@@ -13,7 +13,6 @@ struct TaskIcon: View {
     let seed: String
     let color: Color
     var motion: IconMotion = .none
-    var dot: Color? = nil
     @Environment(\.panelIsShown) private var panelIsShown
 
     private static let size: CGFloat = 22
@@ -43,11 +42,6 @@ struct TaskIcon: View {
             shape.draw(in: iconContext, color: color)
             if motion == .spark, let time {
                 drawSpark(in: context, shape: shape, time: time)
-            }
-            // A small dot in the top right corner, clear of the arms, that stays solid while the icon pulses.
-            if let dot {
-                let point = CGPoint(x: size.width / 2 + Self.size / 2 - 1.5, y: size.height / 2 - Self.size / 2 + 1.5)
-                context.fill(Path(ellipseIn: CGRect(x: point.x - 2.6, y: point.y - 2.6, width: 5.2, height: 5.2)), with: .color(dot))
             }
         }
     }

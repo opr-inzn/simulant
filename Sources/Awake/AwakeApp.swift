@@ -21,8 +21,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let monitor = Monitor()
         // Agents paused for heat continue once the Mac is cool. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
+        // A T3 Code thread waiting on a background command has that command still running, so it counts too.
         let keeper = Keeper(agentsWork: {
-            monitor.isPaused || monitor.threads.contains { $0.state == .working || ($0.source == .claudeCode && $0.state == .waiting) }
+            monitor.isPaused || monitor.threads.contains {
+                $0.state == .working || ($0.state == .waiting && ($0.source == .claudeCode || $0.pending == .tool))
+            }
         })
         status = StatusController(keeper: keeper, monitor: monitor)
     }
@@ -297,8 +300,7 @@ struct ActiveRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 11) {
-            TaskIcon(seed: thread.iconSeed, color: thread.color, motion: isPaused ? .none : thread.state == .working ? .spark : .pulse,
-                     dot: thread.state == .waiting ? Color(red: 0.96, green: 0.78, blue: 0.28) : nil)
+            TaskIcon(seed: thread.iconSeed, color: thread.color, motion: isPaused ? .none : thread.state == .working ? .spark : .pulse)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(thread.title)

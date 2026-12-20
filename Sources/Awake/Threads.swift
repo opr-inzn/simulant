@@ -69,8 +69,11 @@ enum ThreadScanner {
                  WHERE q.thread_id = r.thread_id AND q.status NOT IN ('resolved', 'cancelled')),
           p.workspace_root,
           COALESCE(r.provider_instance_id, r.provider),
-          EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads pt, json_each(pt.payload_json, '$.pendingBackgroundTasks') b
-                 WHERE pt.thread_id = r.thread_id AND json_valid(pt.payload_json) AND json_extract(b.value, '$.awaited') = 1)
+          EXISTS(SELECT 1 FROM orchestration_v2_projection_provider_threads pt,
+                   json_each(CASE WHEN json_valid(pt.payload_json) AND json_type(pt.payload_json, '$.pendingBackgroundTasks') = 'array'
+                             THEN pt.payload_json END, '$.pendingBackgroundTasks') b
+                 WHERE pt.provider_thread_id = r.provider_thread_id
+                   AND CASE WHEN b.type = 'object' THEN json_extract(b.value, '$.awaited') END = 1)
         FROM latest l
         JOIN orchestration_v2_projection_runs r ON r.thread_id = l.thread_id AND r.ordinal = l.ordinal
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -92,14 +95,16 @@ enum ThreadScanner {
             case "completed": .done
             default: .stopped
             }
-            // An agent that ended its turn to wait on a background command, such as a long build, is still working:
-            // T3 Code wakes it with a new run when the command ends. Past two hours, Claude Code has stopped the command.
+            // An agent that ended its turn to wait on a background command, such as a long build, waits as T3 Code shows it,
+            // timed from when the wait began, and keeps the Mac awake: T3 Code wakes it with a new run when the command ends.
+            // Past two hours, Claude Code has stopped the command.
             let ended = row[4].flatMap(parseDate) ?? started
-            if !state.isActive, row[9] == "1", Date().timeIntervalSince(ended) < 2 * 3600 { state = .working }
-            let since = state.isActive ? started : ended
+            let waitsOnCommand = state == .done && row[9] == "1" && Date().timeIntervalSince(ended) < 2 * 3600
+            if waitsOnCommand { state = .waiting }
+            let since = state.isActive && !waitsOnCommand ? started : ended
             let instance = row[8] ?? ""
             let provider = providers[instance] ?? (name: t3DriverName(instance), driver: instance)
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver))
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver, pending: waitsOnCommand ? .tool : .none))
         }
         return latest.values.map(\.thread)
     }
