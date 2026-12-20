@@ -310,8 +310,9 @@ struct ActiveRow: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Text([status, thread.source.rawValue, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([status, thread.providerName, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11))
+                    .lineLimit(1)
                     .foregroundStyle(.secondary)
             }
         }
@@ -344,8 +345,9 @@ struct DoneRow: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Text([thread.state == .stopped ? "Stopped" : "", thread.source.rawValue, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
+                Text([thread.state == .stopped ? "Stopped" : "", thread.providerName, thread.projectName].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.system(size: 11))
+                    .lineLimit(1)
                     .foregroundStyle(.secondary)
             }
         }
@@ -361,6 +363,8 @@ struct DoneRow: View {
 
 extension AgentThread {
     var iconSeed: String { project.isEmpty ? source.rawValue : project }
+    // A T3 Code thread names the provider it runs on; a thread in Codex or Claude Code is its own provider.
+    var providerName: String { provider.isEmpty ? source.rawValue : provider }
 }
 
 private func iconColor(_ state: ThreadState, isPaused: Bool) -> Color {

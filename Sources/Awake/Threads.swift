@@ -28,11 +28,12 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     let state: ThreadState
     let since: Date
     let project: String
+    var provider = ""
 
     var projectName: String { (project as NSString).lastPathComponent }
 
     func with(state: ThreadState, since: Date) -> AgentThread {
-        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project)
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider)
     }
 }
 
@@ -59,7 +60,8 @@ enum ThreadScanner {
         SELECT r.thread_id, t.title, r.status, r.requested_at, r.completed_at, r.ordinal,
           EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q
                  WHERE q.thread_id = r.thread_id AND q.status NOT IN ('resolved', 'cancelled')),
-          p.workspace_root
+          p.workspace_root,
+          COALESCE(r.provider_instance_id, r.provider)
         FROM latest l
         JOIN orchestration_v2_projection_runs r ON r.thread_id = l.thread_id AND r.ordinal = l.ordinal
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -69,6 +71,7 @@ enum ThreadScanner {
         """
         let path = home.appending(path: ".t3/userdata/statev2.sqlite").path
         guard let rows = SQLiteReader.rows(path, sql, [isoString(cutoff)]) else { return nil }
+        let providers = t3ProviderNames()
         var latest: [String: (ordinal: Int, thread: AgentThread)] = [:]
         for row in rows {
             guard let id = row[0], let status = row[2], let started = row[3].flatMap(parseDate) else { continue }
@@ -81,9 +84,33 @@ enum ThreadScanner {
             default: .stopped
             }
             let since = state.isActive ? started : (row[4].flatMap(parseDate) ?? started)
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7])))
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: row[8].map { providers[$0] ?? t3DriverName($0) } ?? ""))
         }
         return latest.values.map(\.thread)
+    }
+
+    // T3 Code names each provider instance in its settings; an instance without a name shows its driver's name, as T3 Code does.
+    private static func t3ProviderNames() -> [String: String] {
+        let url = home.appending(path: ".t3/userdata/settings.json")
+        guard let data = try? Data(contentsOf: url),
+              let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let instances = settings["providerInstances"] as? [String: [String: Any]] else { return [:] }
+        return instances.reduce(into: [:]) { names, entry in
+            let name = (entry.value["displayName"] as? String)?.trimmingCharacters(in: .whitespaces)
+            names[entry.key] = name?.isEmpty == false ? name : t3DriverName(entry.value["driver"] as? String ?? entry.key)
+        }
+    }
+
+    private static func t3DriverName(_ driver: String) -> String {
+        switch driver {
+        case "claudeAgent": "Claude Code"
+        case "codex": "Codex"
+        case "antigravity": "Antigravity"
+        case "muse": "Muse"
+        case "cursor": "Cursor"
+        case "opencode": "OpenCode"
+        default: driver
+        }
     }
 
     // MARK: Codex
