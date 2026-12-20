@@ -84,6 +84,8 @@ struct Panel: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .frame(width: 340)
+        // Keeps the content at the top while the window catches up with a new height. Centered, it jumped when a section folded.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .environment(\.panelIsShown, isShown)
         .onChange(of: isShown) { _, shown in
             guard !shown else { return }

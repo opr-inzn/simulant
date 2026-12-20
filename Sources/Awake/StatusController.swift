@@ -114,8 +114,9 @@ final class StatusController: NSObject {
         bottomLimit = screen.visibleFrame.minY + 8
         isOpen = true
         host.rootView = Panel(keeper: keeper, monitor: monitor, isShown: true)
+        host.view.layoutSubtreeIfNeeded()
         let size = host.preferredContentSize
-        place(size.height > 0 ? size : host.sizeThatFits(in: NSSize(width: Self.width, height: 10_000)))
+        place(size.height > 0 ? size : NSSize(width: Self.width, height: 600))
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
 
