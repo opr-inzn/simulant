@@ -18,8 +18,10 @@ final class Monitor {
     private(set) var apps: [ChatApp] = []
     private(set) var thermal = ProcessInfo.processInfo.thermalState
     private(set) var batteryC: Double?
-    private(set) var isPaused = false
-    private(set) var pausedCount = 0
+    private(set) var stopped: [StoppedProc] = []
+
+    var isPaused: Bool { !stopped.isEmpty }
+    var pausedCount: Int { stopped.count }
 
     var pausesWhenHot = UserDefaults.standard.object(forKey: "pausesWhenHot") as? Bool ?? true {
         didSet {
@@ -34,17 +36,6 @@ final class Monitor {
     var active: [AgentThread] { threads.filter(\.state.isActive).sorted { $0.since < $1.since } }
     var done: [AgentThread] { Array(threads.filter { !$0.state.isActive }.sorted { $0.since > $1.since }.prefix(6)) }
 
-    var heatLabel: String {
-        if isPaused { return "Hot, agents paused" }
-        switch thermal {
-        case .nominal: return "Cool"
-        case .fair: return "Warm"
-        case .serious: return "Hot"
-        default: return "Very hot"
-        }
-    }
-
-    private var stopped: [StoppedProc] = []
     private var coolSince: Date?
     private var lastCPU: [pid_t: UInt64] = [:]
     private var lastTick = Date()
@@ -66,6 +57,8 @@ final class Monitor {
         if let data = try? Data(contentsOf: stoppedURL), let leftovers = try? JSONDecoder().decode([StoppedProc].self, from: data) {
             stopped = leftovers
             resume(reason: nil)
+        } else {
+            try? FileManager.default.removeItem(at: stoppedURL)
         }
         if pausesWhenHot { askForNotifications() }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
@@ -80,26 +73,30 @@ final class Monitor {
     }
 
     private func tick() async {
-        let (procs, found) = await Task.detached { (Procs.all(), ThreadScanner.scan()) }.value
+        let previous = threads
+        let (found, procs) = await Task.detached { (ThreadScanner.scan(previous: previous), Procs.all()) }.value
         threads = found
         thermal = ProcessInfo.processInfo.thermalState
         batteryC = Self.batteryTemperature()
         updateApps(procs)
-        checkHeat(procs)
+        checkHeat()
     }
 
     // MARK: Heat
 
-    private func checkHeat(_ procs: [ProcInfo]) {
+    private func checkHeat() {
         let battery = batteryC ?? 0
         let tooHot = thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue || battery >= Double(batteryLimit)
         if pausesWhenHot, tooHot {
             coolSince = nil
-            if !isPaused {
-                isPaused = true
+            let wasPaused = isPaused
+            let procs = Procs.all()
+            let alive = Dictionary(procs.map { ($0.pid, $0.start) }, uniquingKeysWith: { first, _ in first })
+            stopped.removeAll { alive[$0.pid] != $0.start }
+            pause(HeatTargets.find(in: procs))
+            if !wasPaused, isPaused {
                 notify("Agents paused", "The Mac is too hot. Agents start again when it is cool.")
             }
-            pause(HeatTargets.find(in: procs))
         } else if isPaused {
             let cool = thermal.rawValue <= ProcessInfo.ThermalState.fair.rawValue && battery <= Double(batteryLimit - 4)
             guard cool else { coolSince = nil; return }
@@ -111,13 +108,18 @@ final class Monitor {
         }
     }
 
+    // Each process is saved to disk before it is stopped, so a later launch can always continue it.
     private func pause(_ targets: [ProcInfo]) {
         for proc in targets where !stopped.contains(where: { $0.pid == proc.pid && $0.start == proc.start }) {
-            if kill(proc.pid, SIGSTOP) == 0 {
-                stopped.append(StoppedProc(pid: proc.pid, start: proc.start))
+            stopped.append(StoppedProc(pid: proc.pid, start: proc.start))
+            guard saveStopped() else {
+                stopped.removeLast()
+                return
+            }
+            if kill(proc.pid, SIGSTOP) != 0 {
+                stopped.removeLast()
             }
         }
-        pausedCount = stopped.count
         saveStopped()
     }
 
@@ -127,27 +129,32 @@ final class Monitor {
             kill(proc.pid, SIGCONT)
         }
         stopped = []
-        pausedCount = 0
-        isPaused = false
         coolSince = nil
         saveStopped()
         if let reason { notify("Agents running again", reason) }
     }
 
-    private func saveStopped() {
+    @discardableResult
+    private func saveStopped() -> Bool {
         if stopped.isEmpty {
             try? FileManager.default.removeItem(at: stoppedURL)
-        } else if let data = try? JSONEncoder().encode(stopped) {
-            try? data.write(to: stoppedURL, options: .atomic)
+            return true
         }
+        guard let data = try? JSONEncoder().encode(stopped) else { return false }
+        return (try? data.write(to: stoppedURL, options: .atomic)) != nil
     }
 
     private static func batteryTemperature() -> Double? {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
-        guard let value = IORegistryEntryCreateCFProperty(service, "Temperature" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int else { return nil }
-        return Double(value) / 100
+        func value(_ key: String) -> Int? {
+            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
+        }
+        // VirtualTemperature is in hundredths of a degree Celsius, but Temperature is in tenths of a kelvin.
+        if let celsius = value("VirtualTemperature") { return Double(celsius) / 100 }
+        if let kelvin = value("Temperature") { return Double(kelvin) / 10 - 273.15 }
+        return nil
     }
 
     private func askForNotifications() {
@@ -197,26 +204,37 @@ struct StoppedProc: Codable, Sendable {
 
 enum HeatTargets {
     static let agents: Set<String> = ["claude", "codex"]
-    static let heavy: Set<String> = ["swift-build", "swift-frontend", "swiftc", "swift-driver", "xcodebuild", "clang", "ld", "cargo", "rustc", "tart", "com.apple.Virtualization.VirtualMachine"]
     static let shells: Set<String> = ["zsh", "bash", "fish", "sh", "dash", "tmux", "screen", "login"]
+
+    static func isAgent(_ proc: ProcInfo) -> Bool {
+        agents.contains(proc.name) || agents.contains(proc.comm) || proc.path.contains("/claude/versions/")
+    }
 
     static func find(in procs: [ProcInfo]) -> [ProcInfo] {
         let byPID = Dictionary(procs.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
         let children = Dictionary(grouping: procs, by: \.ppid)
-        let me = getpid()
         var picked: [pid_t: ProcInfo] = [:]
-        for root in procs where agents.contains(root.name) || heavy.contains(root.name) {
+        var runsTart = false
+        for root in procs where isAgent(root) {
             // A shell that sees its foreground job stop puts it in the background, and after SIGCONT the job then stops itself on the first terminal read.
             let isTerminalJob = root.hasTerminal && byPID[root.ppid].map { shells.contains($0.name.trimmingCharacters(in: ["-"])) } == true
             if !isTerminalJob { picked[root.pid] = root }
             var queue = children[root.pid] ?? []
             while let next = queue.popLast() {
                 guard picked[next.pid] == nil else { continue }
-                picked[next.pid] = next
                 queue += children[next.pid] ?? []
+                if isTerminalJob, next.pgid == root.pgid { continue }
+                if next.name == "tart" { runsTart = true }
+                picked[next.pid] = next
             }
         }
-        picked[me] = nil
-        return picked.values.filter { $0.pid > 1 }
+        // A tart VM runs in a Virtualization service that launchd starts, not in a child of tart.
+        if runsTart {
+            for proc in procs where proc.name == "com.apple.Virtualization.VirtualMachine" {
+                picked[proc.pid] = proc
+            }
+        }
+        picked[getpid()] = nil
+        return picked.values.filter { $0.pid > 1 && !$0.isStopped && !$0.isTraced }
     }
 }

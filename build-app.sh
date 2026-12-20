@@ -30,12 +30,12 @@ echo "Built $app"
 
 dest=/Applications/Awake.app
 was_running=0
-if pgrep -xq Awake; then
+if pgrep -u "$(id -u)" -xq Awake; then
     was_running=1
     osascript -e 'quit app id "local.awake"' >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -xq Awake || break; sleep 0.5; done
-    pkill -x Awake || true
-    while pgrep -xq Awake; do sleep 0.2; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$(id -u)" -xq Awake || break; sleep 0.5; done
+    pkill -u "$(id -u)" -x Awake || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$(id -u)" -xq Awake || break; sleep 0.5; done
 fi
 rm -rf "$dest"
 ditto "$app" "$dest"

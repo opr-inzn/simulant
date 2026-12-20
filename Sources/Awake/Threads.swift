@@ -27,15 +27,23 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     let source: Source
     let state: ThreadState
     let since: Date
+    let project: String
+
+    var projectName: String { (project as NSString).lastPathComponent }
+
+    func with(state: ThreadState, since: Date) -> AgentThread {
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project)
+    }
 }
 
 enum ThreadScanner {
     static let doneWindow: TimeInterval = 6 * 3600
     static let staleAfter: TimeInterval = 30 * 60
 
-    static func scan() -> [AgentThread] {
+    static func scan(previous: [AgentThread]) -> [AgentThread] {
         let cutoff = Date().addingTimeInterval(-doneWindow)
-        return t3(after: cutoff) + codex(after: cutoff) + claudeCode(after: cutoff)
+        func kept(_ source: Source) -> [AgentThread] { previous.filter { $0.source == source } }
+        return (t3(after: cutoff) ?? kept(.t3)) + (codex(after: cutoff) ?? kept(.codex)) + claudeCode(after: cutoff)
     }
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser
@@ -43,19 +51,26 @@ enum ThreadScanner {
 
     // MARK: T3 Code
 
-    private static func t3(after cutoff: Date) -> [AgentThread] {
+    private static func t3(after cutoff: Date) -> [AgentThread]? {
         let sql = """
+        WITH latest AS (
+          SELECT thread_id, MAX(ordinal) AS ordinal FROM orchestration_v2_projection_runs GROUP BY thread_id
+        )
         SELECT r.thread_id, t.title, r.status, r.requested_at, r.completed_at, r.ordinal,
           EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q
-                 WHERE q.thread_id = r.thread_id AND q.status NOT IN ('resolved', 'cancelled'))
-        FROM orchestration_v2_projection_runs r
+                 WHERE q.thread_id = r.thread_id AND q.status NOT IN ('resolved', 'cancelled')),
+          p.workspace_root
+        FROM latest l
+        JOIN orchestration_v2_projection_runs r ON r.thread_id = l.thread_id AND r.ordinal = l.ordinal
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
-        WHERE t.deleted_at IS NULL
+        LEFT JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
           AND (r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') OR r.completed_at > ?)
         """
         let path = home.appending(path: ".t3/userdata/statev2.sqlite").path
+        guard let rows = SQLiteReader.rows(path, sql, [isoString(cutoff)]) else { return nil }
         var latest: [String: (ordinal: Int, thread: AgentThread)] = [:]
-        for row in SQLiteReader.rows(path, sql, [isoString(cutoff)]) {
+        for row in rows {
             guard let id = row[0], let status = row[2], let started = row[3].flatMap(parseDate) else { continue }
             let ordinal = Int(row[5] ?? "") ?? 0
             if let known = latest[id], known.ordinal >= ordinal { continue }
@@ -66,39 +81,52 @@ enum ThreadScanner {
             default: .stopped
             }
             let since = state.isActive ? started : (row[4].flatMap(parseDate) ?? started)
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since))
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7])))
         }
         return latest.values.map(\.thread)
     }
 
     // MARK: Codex
 
-    private static func codex(after cutoff: Date) -> [AgentThread] {
+    private static func codex(after cutoff: Date) -> [AgentThread]? {
         let sql = """
-        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message), rollout_path
-        FROM threads WHERE archived = 0 AND updated_at > ?
+        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message), rollout_path, cwd
+        FROM threads
+        WHERE archived = 0 AND updated_at > ? AND COALESCE(originator, '') NOT IN ('T3 Code', 't3code_desktop')
         """
         let path = home.appending(path: ".codex/state_5.sqlite").path
-        return SQLiteReader.rows(path, sql, [String(Int(cutoff.timeIntervalSince1970))]).compactMap { row in
+        guard let rows = SQLiteReader.rows(path, sql, [String(Int(cutoff.timeIntervalSince1970))]) else { return nil }
+        return rows.compactMap { row in
             guard let id = row[0], let rollout = row[2] else { return nil }
             let modified = modificationDate(rollout) ?? .distantPast
+            let age = Date().timeIntervalSince(modified)
             let title = firstLine(row[1] ?? "Codex thread")
-            if let cached = cache.get(rollout, modified), let thread = cached, thread.title == title, !thread.state.isActive { return thread }
+            if let cached = cache.get(rollout, modified), let thread = cached, thread.title == title {
+                guard thread.state.isActive, age > staleAfter else { return thread }
+                return thread.with(state: .stopped, since: modified)
+            }
             var state = ThreadState.stopped
             var since = modified
+            var sawTurn = false
             for line in tailLines(rollout) {
                 guard let object = json(line), object["type"] as? String == "event_msg",
                       let type = (object["payload"] as? [String: Any])?["type"] as? String,
                       let time = (object["timestamp"] as? String).flatMap(parseDate) else { continue }
                 switch type {
-                case "task_started": state = .working; since = time
-                case "task_complete": state = .done; since = time
-                case "turn_aborted": state = .stopped; since = time
-                default: if type.hasSuffix("approval_request"), state == .working { state = .waiting }
+                case "task_started": state = .working; since = time; sawTurn = true
+                case "task_complete": state = .done; since = time; sawTurn = true
+                case "turn_aborted": state = .stopped; since = time; sawTurn = true
+                default:
+                    if type.hasSuffix("approval_request") {
+                        if state == .working { state = .waiting }
+                    } else if state == .waiting {
+                        state = .working
+                    }
                 }
             }
-            if state.isActive, Date().timeIntervalSince(modified) > staleAfter { state = .stopped; since = modified }
-            let thread = AgentThread(id: "codex:" + id, title: title, source: .codex, state: state, since: since)
+            if !sawTurn, age < 30 { state = .working }
+            if state.isActive, age > staleAfter { state = .stopped; since = modified }
+            let thread = AgentThread(id: "codex:" + id, title: title, source: .codex, state: state, since: since, project: ProjectRoot.of(row[3]))
             cache.set(rollout, modified, thread)
             return thread
         }
@@ -132,7 +160,7 @@ enum ThreadScanner {
     private static func settle(_ thread: AgentThread, modified: Date) -> AgentThread {
         let age = Date().timeIntervalSince(modified)
         let state: ThreadState = age < 30 ? .working : age < staleAfter ? .waiting : .stopped
-        return AgentThread(id: thread.id, title: thread.title, source: thread.source, state: state, since: state.isActive ? thread.since : modified)
+        return thread.with(state: state, since: state.isActive ? thread.since : modified)
     }
 
     private static func claudeSession(_ file: URL, modified: Date) -> AgentThread? {
@@ -140,9 +168,11 @@ enum ThreadScanner {
         var lastPrompt: String?
         var promptTime: Date?
         var endedTurn = false
+        var cwd: String?
         for line in tailLines(file.path) {
             guard let object = json(line), let type = object["type"] as? String else { continue }
             if object["entrypoint"] as? String == "t3-code" { return nil }
+            cwd = object["cwd"] as? String ?? cwd
             switch type {
             case "custom-title": title = object["customTitle"] as? String ?? title
             case "ai-title", "summary": title = title ?? (object["aiTitle"] ?? object["summary"]) as? String
@@ -160,9 +190,9 @@ enum ThreadScanner {
             }
         }
         let age = Date().timeIntervalSince(modified)
-        let state: ThreadState = age < 30 ? .working : endedTurn ? .done : age < staleAfter ? .waiting : .stopped
+        let state: ThreadState = endedTurn ? .done : age < 30 ? .working : age < staleAfter ? .waiting : .stopped
         let name = title ?? lastPrompt.map(firstLine) ?? "Claude Code session"
-        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified)
+        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd))
     }
 
     // MARK: Helpers
@@ -173,7 +203,7 @@ enum ThreadScanner {
         let size = (try? handle.seekToEnd()) ?? 0
         let start = size > bytes ? size - bytes : 0
         try? handle.seek(toOffset: start)
-        let text = String(decoding: handle.readDataToEndOfFile(), as: UTF8.self)
+        let text = String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
         let lines = text.split(separator: "\n")
         return start > 0 ? Array(lines.dropFirst()) : lines
     }
@@ -200,6 +230,39 @@ enum ThreadScanner {
     }
 }
 
+enum ProjectRoot {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var known: [String: String] = [:]
+
+    static func of(_ path: String?) -> String {
+        guard let path, !path.isEmpty else { return "" }
+        if let root = lock.withLock({ known[path] }) { return root }
+        let root = find(path)
+        lock.withLock { known[path] = root }
+        return root
+    }
+
+    // A worktree's .git is a file that points into the main checkout's .git/worktrees, so all worktrees of a repository share one root.
+    private static func find(_ path: String) -> String {
+        var folder = URL(fileURLWithPath: path).standardizedFileURL
+        while folder.path != "/" {
+            let git = folder.appending(path: ".git")
+            var isFolder: ObjCBool = false
+            if FileManager.default.fileExists(atPath: git.path, isDirectory: &isFolder) {
+                if isFolder.boolValue { return folder.path }
+                if let text = try? String(contentsOf: git, encoding: .utf8),
+                   let pointer = text.split(separator: "gitdir:").last?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let range = pointer.range(of: "/.git/worktrees/") {
+                    return String(pointer[..<range.lowerBound])
+                }
+                return folder.path
+            }
+            folder.deleteLastPathComponent()
+        }
+        return path
+    }
+}
+
 final class ParseCache: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: (modified: Date, thread: AgentThread?)] = [:]
@@ -214,27 +277,29 @@ final class ParseCache: @unchecked Sendable {
 }
 
 enum SQLiteReader {
-    static func rows(_ path: String, _ sql: String, _ arguments: [String] = []) -> [[String?]] {
-        guard FileManager.default.fileExists(atPath: path),
-              let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return [] }
+    static func rows(_ path: String, _ sql: String, _ arguments: [String] = []) -> [[String?]]? {
+        guard FileManager.default.fileExists(atPath: path) else { return [] }
+        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        guard sqlite3_open_v2("file:\(encoded)?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_open_v2("file:\(encoded)?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return nil }
         sqlite3_busy_timeout(db, 500)
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         for (index, argument) in arguments.enumerated() {
             sqlite3_bind_text(statement, Int32(index + 1), argument, -1, transient)
         }
         var rows: [[String?]] = []
         let columns = sqlite3_column_count(statement)
-        while sqlite3_step(statement) == SQLITE_ROW {
+        var result = sqlite3_step(statement)
+        while result == SQLITE_ROW {
             rows.append((0..<columns).map { column in
                 sqlite3_column_text(statement, column).map { String(cString: $0) }
             })
+            result = sqlite3_step(statement)
         }
-        return rows
+        return result == SQLITE_DONE ? rows : nil
     }
 }
