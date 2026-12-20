@@ -120,7 +120,7 @@ struct Panel: View {
             .foregroundStyle(.secondary)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(NoPressButtonStyle())
         .padding(.bottom, isOpen.wrappedValue ? 8 : 0)
     }
 
@@ -241,6 +241,13 @@ struct WakeLink: View {
         let image = NSImage(size: rep.size)
         image.addRepresentation(rep)
         return image
+    }
+}
+
+// A button that does not dim while it is pressed, for the section headers.
+struct NoPressButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
     }
 }
 
