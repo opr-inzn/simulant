@@ -135,7 +135,6 @@ struct Panel: View {
                     .labelsHidden()
                     .fixedSize()
                 }
-                .padding(.leading, 14)
                 .help("Agents pause when macOS says the Mac is hot, or when the battery reaches this heat.")
             }
             if monitor.isPaused {
