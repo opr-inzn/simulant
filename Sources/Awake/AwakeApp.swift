@@ -92,7 +92,7 @@ struct Panel: View {
     private var statusRow: some View {
         HStack(spacing: 14) {
             Label(keeper.lidClosedOK ? "Awake, lid closed" : keeper.isAwake ? "Awake" : "Can sleep", systemImage: keeper.isAwake ? "point.3.filled.connected.trianglepath.dotted" : "point.3.connected.trianglepath.dotted")
-            Label(keeper.wifiOK ? "Wi-Fi" : "No Wi-Fi", systemImage: keeper.wifiOK ? "wifi" : "wifi.slash")
+            Label(keeper.onHotspot ? "Hotspot" : keeper.wifiOK ? "Wi-Fi" : "No Wi-Fi", systemImage: keeper.onHotspot ? "personalhotspot" : keeper.wifiOK ? "wifi" : "wifi.slash")
                 .foregroundStyle(keeper.wifiOK ? Color.primary : Color.red)
             Label(heatText, systemImage: "thermometer.medium")
                 .foregroundStyle(monitor.isPaused ? Color.red : monitor.thermal.rawValue >= 2 ? Color.orange : Color.primary)
@@ -124,6 +124,12 @@ struct Panel: View {
                 note(lidNote)
             }
             SwitchRow("Turn Wi-Fi off and on when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
+            if !keeper.hotspotAutoJoin {
+                HStack(alignment: .firstTextBaseline) {
+                    note("The Mac does not join your iPhone hotspot on its own. Set “Ask to join hotspots” to Automatic.")
+                    Button("Wi-Fi Settings") { keeper.openWifiSettings() }
+                }
+            }
             HStack {
                 Text("Pause agents when hot")
                 Spacer()

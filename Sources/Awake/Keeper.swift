@@ -10,6 +10,8 @@ final class Keeper {
     private(set) var lidNote: String?
     private(set) var sleepLeftOff = false
     private(set) var wifiOK = true
+    private(set) var onHotspot = false
+    private(set) var hotspotAutoJoin = Keeper.readHotspotAutoJoin()
     var fixesWifi = UserDefaults.standard.object(forKey: "fixesWifi") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fixesWifi, forKey: "fixesWifi") }
     }
@@ -34,7 +36,8 @@ final class Keeper {
 
         wifiMonitor.pathUpdateHandler = { [weak self] path in
             let ok = path.status == .satisfied
-            Task { @MainActor in self?.wifiChanged(ok) }
+            let hotspot = ok && path.isExpensive
+            Task { @MainActor in self?.wifiChanged(ok, hotspot: hotspot) }
         }
         wifiMonitor.start(queue: .main)
 
@@ -89,6 +92,7 @@ final class Keeper {
     }
 
     private func tick() {
+        hotspotAutoJoin = Self.readHotspotAutoJoin()
         if lidClosedOK, !FileManager.default.fileExists(atPath: flagURL.path) {
             lidClosedOK = false
             lidNote = "Lid mode stopped: battery was low"
@@ -100,8 +104,21 @@ final class Keeper {
         }
     }
 
-    private func wifiChanged(_ ok: Bool) {
+    func openWifiSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.wifi-settings-extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private static func readHotspotAutoJoin() -> Bool {
+        let path = "/Library/Preferences/SystemConfiguration/com.apple.airport.preferences.plist"
+        let prefs = NSDictionary(contentsOfFile: path)
+        return prefs?["AutoHotspotMode"] as? String == "Automatic"
+    }
+
+    private func wifiChanged(_ ok: Bool, hotspot: Bool) {
         wifiOK = ok
+        onHotspot = hotspot
         wifiLostSince = ok ? nil : (wifiLostSince ?? Date())
     }
 
