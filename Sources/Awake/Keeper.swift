@@ -118,7 +118,7 @@ final class Keeper {
 
     func setAwake(_ on: Bool) {
         if on, assertionID == 0 {
-            let result = IOPMAssertionCreateWithName("PreventUserIdleSystemSleep" as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Agents are running" as CFString, &assertionID)
+            let result = IOPMAssertionCreateWithName("PreventUserIdleSystemSleep" as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Stay awake is on" as CFString, &assertionID)
             guard result == kIOReturnSuccess else {
                 assertionID = 0
                 return
