@@ -30,9 +30,14 @@ final class Keeper {
     }()
 
     init() {
-        Self.removeAllFlags()
-        sleepLeftOff = Self.sleepIsDisabled()
-        if UserDefaults.standard.bool(forKey: "isAwake") { setAwake(true) }
+        flagURL = Self.adoptRunningGuard()
+        sleepLeftOff = flagURL == nil && Self.sleepIsDisabled()
+        if flagURL != nil {
+            setAwake(true)
+            lidClosedOK = true
+        } else if UserDefaults.standard.bool(forKey: "isAwake") {
+            setAwake(true)
+        }
 
         wifiMonitor.pathUpdateHandler = { [weak self] path in
             let ok = path.status == .satisfied
@@ -44,10 +49,6 @@ final class Keeper {
             Task { @MainActor in self?.internetOK = ok }
         }
         internetMonitor.start(queue: .main)
-
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-            Self.removeAllFlags()
-        }
 
         Task { [weak self] in
             while true {
@@ -138,22 +139,44 @@ final class Keeper {
         wifiLostSince = ok ? nil : (wifiLostSince ?? Date())
     }
 
-    nonisolated private static func removeAllFlags() {
+    // A guard from an earlier Awake keeps running for 30 seconds after it quits, so an update does not turn lid mode off. Its flag file holds the guard's PID.
+    nonisolated private static func adoptRunningGuard() -> URL? {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        for name in names where name.hasPrefix("lid-guard-") {
-            try? FileManager.default.removeItem(at: folder.appending(path: name))
+        var adopted: URL?
+        for name in names.sorted() where name.hasPrefix("lid-guard-") {
+            let flag = folder.appending(path: name)
+            let text = (try? String(contentsOf: flag, encoding: .utf8)) ?? ""
+            if adopted == nil, let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), isGuard(pid) {
+                adopted = flag
+            } else {
+                try? FileManager.default.removeItem(at: flag)
+            }
         }
+        return adopted
     }
 
-    // Runs as root until its flag file is gone, Awake quits or the battery is low, then always turns sleep back on, also when it is killed.
+    nonisolated private static func isGuard(_ pid: pid_t) -> Bool {
+        guard pid > 1, kill(pid, 0) == 0 || errno == EPERM else { return false }
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
+        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "/bin/sh"
+    }
+
+    // Runs as root until its flag file is gone, the battery is low, or no Awake has run for 30 seconds, then always turns sleep back on, also when it is killed.
     nonisolated private static func startLidGuard(flag: String, pid: Int32, batteryLimit: Int) -> Bool {
         let script = """
-        flag="$1"; pid="$2"; limit="$3"; \
+        flag="$1"; pid="$2"; limit="$3"; uid="$4"; gone=0; \
         started="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)"; \
         [ -n "$started" ] || exit 0; \
         cleanup() { /usr/bin/pmset -a disablesleep 0; /bin/rm -f "$flag"; }; \
         trap 'cleanup; exit 0' INT TERM HUP; \
-        while [ -e "$flag" ] && [ "$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)" = "$started" ]; do \
+        echo $$ > "$flag"; \
+        while [ -e "$flag" ]; do \
+        if [ "$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)" != "$started" ]; then \
+        next="$(/usr/bin/pgrep -u "$uid" -x Awake | /usr/bin/head -1)"; \
+        if [ -n "$next" ]; then pid="$next"; started="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)"; gone=0; \
+        else gone=$((gone + 5)); [ "$gone" -ge 30 ] && break; fi; \
+        fi; \
         /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1' || /usr/bin/pmset -a disablesleep 1; \
         batt=$(/usr/bin/pmset -g batt); \
         case "$batt" in *"Battery Power"*) \
@@ -163,7 +186,7 @@ final class Keeper {
         done; \
         cleanup
         """
-        let command = "/usr/bin/nohup /bin/sh -c \(shellQuote(script)) awake-guard \(shellQuote(flag)) \(pid) \(batteryLimit) >/dev/null 2>&1 &"
+        let command = "/usr/bin/nohup /bin/sh -c \(shellQuote(script)) awake-guard \(shellQuote(flag)) \(pid) \(batteryLimit) \(getuid()) >/dev/null 2>&1 &"
         return runAsAdmin(command, prompt: "Awake needs your password to keep the Mac awake with the lid closed.")
     }
 

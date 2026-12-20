@@ -141,7 +141,7 @@ enum MenuBarIcon {
                 let angle = degrees * .pi / 180
                 let end = CGPoint(x: center.x + 6.6 * cos(angle), y: center.y + 6.6 * sin(angle))
                 let arm = NSBezierPath()
-                arm.move(to: center)
+                arm.move(to: CGPoint(x: center.x + 2.6 * cos(angle), y: center.y + 2.6 * sin(angle)))
                 arm.line(to: CGPoint(x: center.x + 4.9 * cos(angle), y: center.y + 4.9 * sin(angle)))
                 arm.lineWidth = 1.4
                 arm.lineCapStyle = .round
@@ -150,7 +150,10 @@ enum MenuBarIcon {
                 tip.lineWidth = 1.2
                 tip.stroke()
             }
-            NSBezierPath(ovalIn: NSRect(x: center.x - 2, y: center.y - 2, width: 4, height: 4)).fill()
+            let hub = NSBezierPath(rect: NSRect(x: center.x - 2.6, y: center.y - 2.6, width: 5.2, height: 5.2))
+            hub.append(NSBezierPath(ovalIn: NSRect(x: center.x - 1.4, y: center.y - 1.4, width: 2.8, height: 2.8)))
+            hub.windingRule = .evenOdd
+            hub.fill()
             return true
         }
         image.isTemplate = true
