@@ -7,14 +7,20 @@ cd "$(dirname "$0")"
 swift build -c release
 app=build/Awake.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp .build/release/Awake "$app/Contents/MacOS/Awake"
+# Compile the Liquid Glass icon (Assets.car) plus an AppIcon.icns fallback. actool needs absolute paths.
+xcrun actool "$PWD/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" \
+    --platform macosx --minimum-deployment-target 14.0 --app-icon AppIcon \
+    --output-partial-info-plist "$(mktemp -d)/icon.plist" >/dev/null
 cat > "$app/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>Awake</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>local.awake</string>
     <key>CFBundleName</key><string>Awake</string>
     <key>CFBundlePackageType</key><string>APPL</string>
