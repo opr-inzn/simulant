@@ -157,10 +157,7 @@ struct Panel: View {
                     Label("Lock Mac", systemImage: "lock")
                 }
                 Spacer()
-                Button("Quit Awake") {
-                    keeper.setLidClosed(false)
-                    NSApp.terminate(nil)
-                }
+                Button("Quit Awake") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             }
             .controlSize(.regular)

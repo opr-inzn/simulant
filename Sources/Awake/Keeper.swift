@@ -14,10 +14,10 @@ final class Keeper {
     var fixesWifi = UserDefaults.standard.object(forKey: "fixesWifi") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fixesWifi, forKey: "fixesWifi") }
     }
-    let batteryLimit = 20
+    // Lid mode stops at this battery percentage.
+    nonisolated static let lowBattery = 20
 
     private var assertionID: IOPMAssertionID = 0
-    private var flagURL: URL?
     private var internetOK = true
     private let wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
     private let internetMonitor = NWPathMonitor()
@@ -30,13 +30,15 @@ final class Keeper {
     }()
 
     init() {
-        flagURL = Self.adoptRunningGuard()
-        sleepLeftOff = flagURL == nil && Self.sleepIsDisabled()
-        if flagURL != nil {
+        Self.removeOldGuardFiles()
+        lidClosedOK = Self.helperIsInstalled() && FileManager.default.fileExists(atPath: Self.lidFlag.path)
+        sleepLeftOff = !lidClosedOK && Self.sleepIsDisabled()
+        if lidClosedOK || UserDefaults.standard.bool(forKey: "isAwake") {
             setAwake(true)
-            lidClosedOK = true
-        } else if UserDefaults.standard.bool(forKey: "isAwake") {
-            setAwake(true)
+        }
+        // Lid mode is on but the helper is missing or from an older Awake, so it is installed again. That asks for the password.
+        if !lidClosedOK, FileManager.default.fileExists(atPath: Self.lidFlag.path) {
+            setLidClosed(true)
         }
 
         wifiMonitor.pathUpdateHandler = { [weak self] path in
@@ -77,35 +79,40 @@ final class Keeper {
         UserDefaults.standard.set(on, forKey: "isAwake")
     }
 
+    // Lid mode is a file the root helper watches, so it lasts through updates and restarts. Only installing the helper asks for the password.
     func setLidClosed(_ on: Bool) {
         guard on else {
-            if let flagURL { try? FileManager.default.removeItem(at: flagURL) }
-            flagURL = nil
+            try? FileManager.default.removeItem(at: Self.lidFlag)
             lidClosedOK = false
             return
         }
         guard !isAsking, !lidClosedOK else { return }
         lidNote = nil
-        let flag = Self.folder.appending(path: "lid-guard-\(UUID().uuidString)")
-        guard FileManager.default.createFile(atPath: flag.path, contents: nil) else {
-            lidNote = "Lid mode could not start."
+        guard !Self.helperIsInstalled() else {
+            turnOnLidMode()
             return
         }
         isAsking = true
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let limit = batteryLimit
         Task {
-            let started = await Task.detached { Self.startLidGuard(flag: flag.path, pid: pid, batteryLimit: limit) }.value
+            let installed = await Task.detached { Self.installHelper() }.value
             isAsking = false
-            guard started, FileManager.default.fileExists(atPath: flag.path) else {
-                try? FileManager.default.removeItem(at: flag)
-                return
+            if installed {
+                turnOnLidMode()
+            } else {
+                try? FileManager.default.removeItem(at: Self.lidFlag)
+                lidNote = "Lid mode could not start."
             }
-            flagURL = flag
-            setAwake(true)
-            lidClosedOK = true
-            sleepLeftOff = false
         }
+    }
+
+    private func turnOnLidMode() {
+        guard FileManager.default.createFile(atPath: Self.lidFlag.path, contents: nil) else {
+            lidNote = "Lid mode could not start."
+            return
+        }
+        setAwake(true)
+        lidClosedOK = true
+        sleepLeftOff = false
     }
 
     func allowSleepAgain() {
@@ -119,8 +126,7 @@ final class Keeper {
     }
 
     private func tick() {
-        if lidClosedOK, let flagURL, !FileManager.default.fileExists(atPath: flagURL.path) {
-            self.flagURL = nil
+        if lidClosedOK, !FileManager.default.fileExists(atPath: Self.lidFlag.path) {
             lidClosedOK = false
             lidNote = "Lid mode stopped: battery was low"
         }
@@ -139,55 +145,85 @@ final class Keeper {
         wifiLostSince = ok ? nil : (wifiLostSince ?? Date())
     }
 
-    // A guard from an earlier Awake keeps running for 30 seconds after it quits, so an update does not turn lid mode off. Its flag file holds the guard's PID.
-    nonisolated private static func adoptRunningGuard() -> URL? {
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-        var adopted: URL?
-        for name in names.sorted() where name.hasPrefix("lid-guard-") {
-            let flag = folder.appending(path: name)
-            let text = (try? String(contentsOf: flag, encoding: .utf8)) ?? ""
-            if adopted == nil, let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)), isGuard(pid) {
-                adopted = flag
-            } else {
-                try? FileManager.default.removeItem(at: flag)
-            }
+    nonisolated static let lidFlag = folder.appending(path: "lid-mode")
+    nonisolated private static let helperLabel = "local.awake.lidguard"
+    nonisolated private static let helperFolder = "/Library/Application Support/Awake"
+    nonisolated private static let helperScriptPath = helperFolder + "/lid-guard.sh"
+    nonisolated private static let helperPlistPath = "/Library/LaunchDaemons/\(helperLabel).plist"
+
+    // Runs as root from launchd, also after a restart. While the lid mode file exists, Awake runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. Awake may be gone for 30 seconds, so an update does not stop lid mode.
+    nonisolated private static let helperScript = """
+    #!/bin/sh
+    flag="$1"; uid="$2"; limit="$3"; held=0; gone=0
+    disabled() { /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1'; }
+    disabled && held=1
+    trap '[ "$held" = 1 ] && /usr/bin/pmset -a disablesleep 0; exit 0' INT TERM HUP
+    while :; do
+        want=0
+        if [ -e "$flag" ]; then
+            if /usr/bin/pgrep -u "$uid" -x Awake >/dev/null; then gone=0; else gone=$((gone + 5)); fi
+            [ "$gone" -lt 30 ] && want=1
+            batt=$(/usr/bin/pmset -g batt)
+            case "$batt" in *"Battery Power"*)
+                pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
+                if [ -n "$pct" ] && [ "$pct" -le "$limit" ]; then want=0; /bin/rm -f "$flag"; fi;;
+            esac
+        else
+            gone=0
+        fi
+        if [ "$want" = 1 ]; then
+            disabled || /usr/bin/pmset -a disablesleep 1
+            held=1
+        elif [ "$held" = 1 ]; then
+            /usr/bin/pmset -a disablesleep 0
+            held=0
+        fi
+        /bin/sleep 5 & wait $!
+    done
+
+    """
+
+    nonisolated private static func helperPlist() -> Data {
+        let plist: [String: Any] = [
+            "Label": helperLabel,
+            "ProgramArguments": ["/bin/sh", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery)],
+            "RunAtLoad": true,
+            "KeepAlive": true,
+        ]
+        return (try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)) ?? Data()
+    }
+
+    nonisolated private static func helperIsInstalled() -> Bool {
+        FileManager.default.contents(atPath: helperScriptPath) == Data(helperScript.utf8)
+            && FileManager.default.contents(atPath: helperPlistPath) == helperPlist()
+    }
+
+    nonisolated private static func installHelper() -> Bool {
+        let staging = FileManager.default.temporaryDirectory.appending(path: "awake-helper-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: staging) }
+        do {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            try Data(helperScript.utf8).write(to: staging.appending(path: "lid-guard.sh"))
+            try helperPlist().write(to: staging.appending(path: "helper.plist"))
+        } catch {
+            return false
         }
-        return adopted
+        let command = [
+            "/usr/bin/install -d -o root -g wheel -m 755 \(shellQuote(helperFolder))",
+            "/usr/bin/install -o root -g wheel -m 644 \(shellQuote(staging.appending(path: "lid-guard.sh").path)) \(shellQuote(helperScriptPath))",
+            "/usr/bin/install -o root -g wheel -m 644 \(shellQuote(staging.appending(path: "helper.plist").path)) \(shellQuote(helperPlistPath))",
+            "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
+            "/bin/launchctl bootstrap system \(shellQuote(helperPlistPath))",
+        ].joined(separator: " && ")
+        return runAsAdmin(command, prompt: "Awake needs your password once to keep the Mac awake with the lid closed, also after a restart.") && helperIsInstalled()
     }
 
-    nonisolated private static func isGuard(_ pid: pid_t) -> Bool {
-        guard pid > 1, kill(pid, 0) == 0 || errno == EPERM else { return false }
-        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return false }
-        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self) == "/bin/sh"
-    }
-
-    // Runs as root until its flag file is gone, the battery is low, or no Awake has run for 30 seconds, then always turns sleep back on, also when it is killed.
-    nonisolated private static func startLidGuard(flag: String, pid: Int32, batteryLimit: Int) -> Bool {
-        let script = """
-        flag="$1"; pid="$2"; limit="$3"; uid="$4"; gone=0; \
-        started="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)"; \
-        [ -n "$started" ] || exit 0; \
-        cleanup() { /usr/bin/pmset -a disablesleep 0; /bin/rm -f "$flag"; }; \
-        trap 'cleanup; exit 0' INT TERM HUP; \
-        echo $$ > "$flag"; \
-        while [ -e "$flag" ]; do \
-        if [ "$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)" != "$started" ]; then \
-        next="$(/usr/bin/pgrep -u "$uid" -x Awake | /usr/bin/head -1)"; \
-        if [ -n "$next" ]; then pid="$next"; started="$(/bin/ps -p "$pid" -o lstart= 2>/dev/null)"; gone=0; \
-        else gone=$((gone + 5)); [ "$gone" -ge 30 ] && break; fi; \
-        fi; \
-        /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1' || /usr/bin/pmset -a disablesleep 1; \
-        batt=$(/usr/bin/pmset -g batt); \
-        case "$batt" in *"Battery Power"*) \
-        pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %); \
-        if [ -n "$pct" ] && [ "$pct" -le "$limit" ]; then break; fi;; esac; \
-        /bin/sleep 5 & wait $!; \
-        done; \
-        cleanup
-        """
-        let command = "/usr/bin/nohup /bin/sh -c \(shellQuote(script)) awake-guard \(shellQuote(flag)) \(pid) \(batteryLimit) \(getuid()) >/dev/null 2>&1 &"
-        return runAsAdmin(command, prompt: "Awake needs your password to keep the Mac awake with the lid closed.")
+    // Lid guards from earlier versions of Awake used one file each.
+    nonisolated private static func removeOldGuardFiles() {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where name.hasPrefix("lid-guard-") {
+            try? FileManager.default.removeItem(at: folder.appending(path: name))
+        }
     }
 
     nonisolated private static func runAsAdmin(_ command: String, prompt: String) -> Bool {
