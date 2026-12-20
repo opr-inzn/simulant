@@ -1,5 +1,6 @@
 import AppKit
 import IOKit
+import IOKit.ps
 import IOKit.pwr_mgt
 import Network
 import Observation
@@ -205,7 +206,7 @@ final class Keeper {
         // The helper turns sleep back on within 5 seconds. A Mac whose closed lid would put it to sleep then sleeps right away.
         if sleepsWhenFree, !Self.sleepIsDisabled() {
             sleepsWhenFree = false
-            if Self.closedLidSleeps() { run("/usr/bin/pmset", ["sleepnow"]) }
+            if Self.closedLidSleeps() { Task.detached { run("/usr/bin/pmset", ["sleepnow"]) } }
         }
     }
 
@@ -303,7 +304,7 @@ final class Keeper {
     #!/bin/sh
     flag="$1"; uid="$2"; limit="$3"; topic="$4"; remote="$5"
     dir="/Library/Application Support/Awake"; request="$dir/wake-request"; logfile="$dir/helper.log"
-    held=0; gone=0; sched=""; fresh=0; quiet=0; last=$(/bin/date +%s)
+    held=0; gone=0; low=0; sched=""; fresh=0; quiet=0; last=$(/bin/date +%s)
     case "$topic" in *[!A-Za-z0-9_-]*) topic="";; esac
     disabled() { /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1'; }
     log() {
@@ -341,6 +342,7 @@ final class Keeper {
     }
     disabled && held=1
     trap 'unschedule; [ "$held" = 1 ] && /usr/bin/pmset -a disablesleep 0; exit 0' INT TERM HUP
+    n=0
     while :; do
         now=$(/bin/date +%s)
         if [ $((now - last)) -gt 30 ] && [ -n "$topic" ] && [ -e "$remote" ]; then
@@ -349,37 +351,46 @@ final class Keeper {
             /usr/bin/caffeinate -i -t 30 >/dev/null 2>&1 &
         fi
         last=$now
+        # Wake from iPhone every 5 seconds, and every second just after a wake, when the Mac may soon sleep again.
         if [ -n "$topic" ] && [ -e "$remote" ]; then
-            schedule
-            if [ "$fresh" -gt 0 ] || [ "$quiet" -ge 6 ]; then
-                quiet=0
-                if poll; then fresh=0; else [ "$fresh" -gt 0 ] && fresh=$((fresh - 1)); fi
-            else
-                quiet=$((quiet + 1))
+            if [ "$fresh" -gt 0 ] || [ $((n % 5)) = 0 ]; then
+                schedule
+                if [ "$fresh" -gt 0 ] || [ "$quiet" -ge 6 ]; then
+                    quiet=0
+                    if poll; then fresh=0; else [ "$fresh" -gt 0 ] && fresh=$((fresh - 1)); fi
+                else
+                    quiet=$((quiet + 1))
+                fi
             fi
         elif [ -n "$sched" ]; then
             unschedule
         fi
+        # Lid mode every second, so the lid can close soon after an agent starts. The battery and the sleep setting are checked every 5 seconds, and right away before sleep is turned off.
         want=0
         if [ -e "$flag" ] || requested; then
-            if /usr/bin/pgrep -u "$uid" -x Awake >/dev/null; then gone=0; else gone=$((gone + 5)); fi
+            if /usr/bin/pgrep -u "$uid" -x Awake >/dev/null; then gone=0; else gone=$((gone + 1)); fi
             [ "$gone" -lt 30 ] && want=1
-            batt=$(/usr/bin/pmset -g batt)
-            case "$batt" in *"Battery Power"*)
-                pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
-                if [ -n "$pct" ] && [ "$pct" -le "$limit" ]; then want=0; /bin/rm -f "$flag"; fi;;
-            esac
+            if [ "$held" = 0 ] || [ $((n % 5)) = 0 ]; then
+                low=0
+                batt=$(/usr/bin/pmset -g batt)
+                case "$batt" in *"Battery Power"*)
+                    pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
+                    [ -n "$pct" ] && [ "$pct" -le "$limit" ] && low=1;;
+                esac
+            fi
+            if [ "$low" = 1 ]; then want=0; /bin/rm -f "$flag"; fi
         else
             gone=0
         fi
         if [ "$want" = 1 ]; then
-            disabled || /usr/bin/pmset -a disablesleep 1
+            if [ "$held" = 0 ] || [ $((n % 5)) = 0 ]; then disabled || /usr/bin/pmset -a disablesleep 1; fi
             held=1
         elif [ "$held" = 1 ]; then
             /usr/bin/pmset -a disablesleep 0
             held=0
         fi
-        /bin/sleep 5 & wait $!
+        n=$(((n + 1) % 3600))
+        /bin/sleep 1 & wait $!
     done
 
     """
@@ -439,27 +450,34 @@ final class Keeper {
 
     // The lid is closed and that would put the Mac to sleep. With an external display on power, a closed lid does not, so the Mac is in use.
     nonisolated private static func closedLidSleeps() -> Bool {
+        rootDomainFlag("AppleClamshellState") && rootDomainFlag("AppleClamshellCausesSleep")
+    }
+
+    // What pmset -g shows as SleepDisabled, read without starting pmset.
+    nonisolated private static func sleepIsDisabled() -> Bool {
+        rootDomainFlag("SleepDisabled")
+    }
+
+    nonisolated private static func rootDomainFlag(_ key: String) -> Bool {
         let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
         guard root != 0 else { return false }
         defer { IOObjectRelease(root) }
-        func flag(_ key: String) -> Bool {
-            IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
-        }
-        return flag("AppleClamshellState") && flag("AppleClamshellCausesSleep")
+        return IORegistryEntryCreateCFProperty(root, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool ?? false
     }
 
-    // The same test the helper makes, so agent lid mode does not start only for the helper to stop it.
+    // The same test the helper makes with pmset -g batt, so agent lid mode does not start only for the helper to stop it.
     nonisolated private static func batteryIsLow() -> Bool {
-        let batt = run("/usr/bin/pmset", ["-g", "batt"])
-        guard batt.contains("Battery Power"), let match = batt.firstMatch(of: #/(\d+)%/#), let percent = Int(match.1) else { return false }
-        return percent <= lowBattery
-    }
-
-    nonisolated private static func sleepIsDisabled() -> Bool {
-        run("/usr/bin/pmset", ["-g"]).split(separator: "\n").contains { line in
-            let parts = line.split(whereSeparator: \.isWhitespace)
-            return parts.first == "SleepDisabled" && parts.last == "1"
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? == kIOPSBatteryPowerValue,
+              let sources = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return false }
+        for source in sources {
+            guard let description = IOPSGetPowerSourceDescription(info, source)?.takeUnretainedValue() as? [String: Any],
+                  description[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
+                  let current = description[kIOPSCurrentCapacityKey] as? Int,
+                  let maximum = description[kIOPSMaxCapacityKey] as? Int, maximum > 0 else { continue }
+            return Int((Double(current) * 100 / Double(maximum)).rounded()) <= lowBattery
         }
+        return false
     }
 
     nonisolated private static func restartWifi() async {
