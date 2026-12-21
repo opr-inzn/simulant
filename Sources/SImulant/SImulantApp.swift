@@ -199,7 +199,7 @@ struct Panel: View {
             SwitchRow("Pause agents when hot", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
             if monitor.pausesWhenHot {
                 HStack(spacing: 4) {
-                    Text("Battery limit")
+                    Text("Pause when battery reaches")
                     Spacer()
                     // A plain value that opens the list, instead of a boxed pop-up button.
                     Menu {
@@ -224,7 +224,7 @@ struct Panel: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
-                .help("Agents pause when macOS says the Mac is hot, or when the battery reaches this heat.")
+                .help("Agents pause when macOS says the Mac is hot, or when the battery reaches this temperature.")
             }
             if monitor.isPaused {
                 note("\(monitor.pausedCount) programs are paused. They start again after 2 minutes of cool.")
