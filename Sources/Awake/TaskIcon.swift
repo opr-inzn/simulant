@@ -6,7 +6,7 @@ extension EnvironmentValues {
 }
 
 enum IconMotion {
-    case none, spark, pulse
+    case none, spark, wait
 }
 
 struct TaskIcon: View {
@@ -35,59 +35,105 @@ struct TaskIcon: View {
     private func canvas(time: Double?) -> some View {
         Canvas { context, size in
             let shape = IconShape(seed: seed, center: CGPoint(x: size.width / 2, y: size.height / 2), radius: Self.size / 2)
-            var iconContext = context
-            if motion == .pulse, let time {
-                iconContext.opacity = 0.55 + 0.45 * (0.5 + 0.5 * cos(time * 2 * .pi / 2.4))
-            }
-            shape.draw(in: iconContext, color: color)
-            if motion == .spark, let time {
-                drawSpark(in: context, shape: shape, time: time)
+            shape.draw(in: context, color: color)
+            if let time {
+                switch motion {
+                case .spark: drawLight(in: context, shape: shape, time: time, leg: 2.4)
+                case .wait: drawLight(in: context, shape: shape, time: time, leg: 4.8)
+                case .none: break
+                }
             }
         }
     }
 
-    private func drawSpark(in context: GraphicsContext, shape: IconShape, time: Double) {
-        let period = 1.6
-        var phase = SeededRandom(seed: seed)
-        let offset = Double(phase.next(1000)) / 1000 * period
-        let cycle = Int(((time + offset) / period).rounded(.down))
-        let progress = (time + offset) / period - Double(cycle)
-        var random = SeededRandom(seed: seed + String(cycle))
-        let spoke = shape.spokes[random.next(shape.spokes.count)]
-        let outward = random.next(3) != 0
-        let eased = progress * progress * (3 - 2 * progress)
-        let from = outward ? spoke.start : spoke.end
-        let to = outward ? spoke.end : spoke.start
-        let point = CGPoint(x: from.x + (to.x - from.x) * eased, y: from.y + (to.y - from.y) * eased)
-        let strength = sin(.pi * progress)
+    // One light tours the icon: from an end ring in along its arm, around the hub to the next arm, out to that ring, where it rests a moment, and on. A waiting agent's light takes the same route at half speed.
+    private func drawLight(in context: GraphicsContext, shape: IconShape, time: Double, leg: Double) {
+        let count = shape.spokes.count
+        guard count > 0 else { return }
+        var random = SeededRandom(seed: seed)
+        let offset = Double(random.next(1000)) / 1000 * leg * Double(count)
+        let position = (time + offset) / leg
+        let legIndex = Int(position.rounded(.down))
+        let from = (legIndex % count + count) % count
+        let to = (from + 1) % count
+        let route = shape.route(from: from, to: to)
+
+        // The first fifth of each leg rests on the ring, the rest moves, slow at both ends.
+        let rest = 0.2
+        let local = position - Double(legIndex)
+        let moving = max(0, (local - rest) / (1 - rest))
+        let eased = moving * moving * (3 - 2 * moving)
+        let distance = eased * route.length
+        let light = route.point(at: distance)
 
         var trail = Path()
-        trail.move(to: from)
-        trail.addLine(to: point)
-        context.stroke(trail, with: .color(.white.opacity(0.45 * strength)), style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
+        trail.move(to: route.point(at: max(0, distance - 4)))
+        for step in 1...8 {
+            trail.addLine(to: route.point(at: max(0, distance - 4 + 4 * Double(step) / 8)))
+        }
+        context.stroke(trail, with: .linearGradient(Gradient(colors: [.white.opacity(0), .white.opacity(0.45)]), startPoint: route.point(at: max(0, distance - 4)), endPoint: light), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
 
-        if progress > 0.75 {
-            let arrive = (progress - 0.75) / 0.25
-            let dot = CGRect(x: to.x - 2.4, y: to.y - 2.4, width: 4.8, height: 4.8)
-            context.fill(Path(ellipseIn: dot), with: .color(color.opacity(0.8 * sin(.pi * arrive))))
+        // The rings the light leaves and reaches fill as it sits in them.
+        for index in [from, to] {
+            let end = shape.spokes[index].end
+            let near = max(0, 1 - hypot(light.x - end.x, light.y - end.y) / 3.5)
+            guard near > 0 else { continue }
+            let ring = CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5)
+            context.fill(shape.squareEnds ? Path(ring) : Path(ellipseIn: ring), with: .color(color.opacity(0.8 * near)))
         }
 
         context.drawLayer { layer in
             layer.addFilter(.blur(radius: 2.5))
-            let glow = CGRect(x: point.x - 3.5, y: point.y - 3.5, width: 7, height: 7)
-            layer.fill(Path(ellipseIn: glow), with: .color(color.opacity(strength)))
+            let glow = CGRect(x: light.x - 3.5, y: light.y - 3.5, width: 7, height: 7)
+            layer.fill(Path(ellipseIn: glow), with: .color(color))
         }
-        let core = CGRect(x: point.x - 1.2, y: point.y - 1.2, width: 2.4, height: 2.4)
-        context.fill(Path(ellipseIn: core), with: .color(.white.opacity(strength)))
+        let core = CGRect(x: light.x - 1.2, y: light.y - 1.2, width: 2.4, height: 2.4)
+        context.fill(Path(ellipseIn: core), with: .color(.white))
     }
 }
 
 private struct IconShape {
     struct Spoke {
+        let angle: Double
+        // Where the arm meets the hub.
         let start: CGPoint
+        // Where the arm meets its end ring. The arm stops there instead of running on to the ring's center.
+        let armEnd: CGPoint
         let end: CGPoint
         let branches: [(CGPoint, CGPoint)]
     }
+
+    // A line through points, measured so a light can move along it at an even speed.
+    struct Route {
+        let points: [CGPoint]
+        let lengths: [Double]
+        var length: Double { lengths.last ?? 0 }
+
+        init(_ points: [CGPoint]) {
+            self.points = points
+            var total = 0.0
+            var lengths = [0.0]
+            for (a, b) in zip(points, points.dropFirst()) {
+                total += hypot(b.x - a.x, b.y - a.y)
+                lengths.append(total)
+            }
+            self.lengths = lengths
+        }
+
+        func point(at distance: Double) -> CGPoint {
+            guard let first = points.first else { return .zero }
+            for index in 1..<max(1, points.count) where lengths[index] >= distance {
+                let span = lengths[index] - lengths[index - 1]
+                let t = span > 0 ? (distance - lengths[index - 1]) / span : 0
+                let a = points[index - 1], b = points[index]
+                return CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            }
+            return points.last ?? first
+        }
+    }
+
+    static let ringHalf: CGFloat = 1.9
+    static let hubHalf: CGFloat = 2.3
 
     let spokes: [Spoke]
     let squareEnds: Bool
@@ -97,9 +143,11 @@ private struct IconShape {
         var random = SeededRandom(seed: seed)
         let count = [3, 4, 4, 6][random.next(4)]
         let turn = Double(random.next(4)) * .pi / 4 + .pi / 4
-        let inner = radius * (0.25 + Double(random.next(3)) * 0.08)
-        squareEnds = random.next(2) == 0
+        // Once picked the gap between the hub and the arms. The arms now reach the hub, but the draw stays so every project keeps the rest of its icon.
+        _ = random.next(3)
+        let squareEnds = random.next(2) == 0
         let hasBranches = random.next(3) == 0
+        self.squareEnds = squareEnds
         self.center = center
 
         func point(_ origin: CGPoint, _ distance: Double, _ angle: Double) -> CGPoint {
@@ -113,8 +161,30 @@ private struct IconShape {
                 let middle = point(center, radius * 0.55, angle)
                 branches = [-0.6, 0.6].map { (middle, point(middle, radius * 0.3, angle + $0)) }
             }
-            return Spoke(start: point(center, inner, angle), end: point(center, radius * 0.78, angle), branches: branches)
+            let end = point(center, radius * 0.78, angle)
+            return Spoke(angle: angle, start: Self.edge(of: center, half: Self.hubHalf, square: !squareEnds, toward: angle), armEnd: Self.edge(of: end, half: Self.ringHalf, square: squareEnds, toward: angle + .pi), end: end, branches: branches)
         }
+    }
+
+    // Where a line from `origin` at `angle` leaves a circle of radius `half`, or an upright square that far from its center to each side.
+    static func edge(of origin: CGPoint, half: CGFloat, square: Bool, toward angle: Double) -> CGPoint {
+        let distance = square ? half / max(abs(cos(angle)), abs(sin(angle))) : half
+        return CGPoint(x: origin.x + distance * cos(angle), y: origin.y + distance * sin(angle))
+    }
+
+    // From the middle of one end ring, in along its arm, around the hub's outline to the next arm, and out to the middle of that arm's ring.
+    func route(from: Int, to: Int) -> Route {
+        let a = spokes[from], b = spokes[to]
+        let hubIsSquare = !squareEnds
+        var sweep = b.angle - a.angle
+        if sweep <= 0 { sweep += 2 * .pi }
+        var points = [a.end, a.armEnd]
+        let steps = 12
+        for step in 0...steps {
+            points.append(Self.edge(of: center, half: Self.hubHalf, square: hubIsSquare, toward: a.angle + sweep * Double(step) / Double(steps)))
+        }
+        points += [b.armEnd, b.end]
+        return Route(points)
     }
 
     func draw(in context: GraphicsContext, color: Color) {
@@ -122,16 +192,18 @@ private struct IconShape {
         for spoke in spokes {
             var line = Path()
             line.move(to: spoke.start)
-            line.addLine(to: spoke.end)
+            line.addLine(to: spoke.armEnd)
             for (from, to) in spoke.branches {
                 line.move(to: from)
                 line.addLine(to: to)
             }
             context.stroke(line, with: .color(color), style: style)
-            let dot = CGRect(x: spoke.end.x - 1.9, y: spoke.end.y - 1.9, width: 3.8, height: 3.8)
+            let half = Self.ringHalf
+            let dot = CGRect(x: spoke.end.x - half, y: spoke.end.y - half, width: 2 * half, height: 2 * half)
             context.stroke(squareEnds ? Path(dot) : Path(ellipseIn: dot), with: .color(color), lineWidth: 1.2)
         }
-        let core = CGRect(x: center.x - 2.3, y: center.y - 2.3, width: 4.6, height: 4.6)
+        let half = Self.hubHalf
+        let core = CGRect(x: center.x - half, y: center.y - half, width: 2 * half, height: 2 * half)
         context.stroke(squareEnds ? Path(ellipseIn: core) : Path(core), with: .color(color), lineWidth: 1.3)
     }
 }

@@ -475,7 +475,7 @@ struct ActiveRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 11) {
-            TaskIcon(seed: thread.iconSeed, color: thread.color, motion: isPaused ? .none : thread.state == .working ? .spark : .pulse)
+            TaskIcon(seed: thread.iconSeed, color: thread.color, motion: isPaused ? .none : thread.state == .working ? .spark : .wait)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(thread.title)
