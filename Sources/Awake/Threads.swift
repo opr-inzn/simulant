@@ -37,7 +37,12 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     var driver = ""
     var pending = PendingTool.none
 
-    var projectName: String { (project as NSString).lastPathComponent }
+    // T3 Code runs a thread that has no project in its scratch folder and calls it No Project.
+    var projectName: String {
+        project == AgentThread.t3Scratch ? "No Project" : (project as NSString).lastPathComponent
+    }
+
+    static let t3Scratch = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".t3/scratch").standardizedFileURL.path
 
     func with(state: ThreadState, since: Date) -> AgentThread {
         AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, driver: driver, pending: pending)
