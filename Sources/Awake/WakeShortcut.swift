@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 
 // A "Wake Mac" shortcut for the iPhone that opens the wake link in the background, so it can run from Siri, the Action Button, Control Centre or the Lock Screen instead of Safari.
 // The Shortcuts app only imports signed shortcut files, and signing goes through Apple, so it takes a few seconds and needs a network connection.
@@ -13,9 +14,8 @@ enum WakeShortcut {
     nonisolated private static func make(_ link: URL) -> URL? {
         let fm = FileManager.default
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "local.awake/Shortcut")
-        // Named after the topic, the first path component of the link.
-        guard link.pathComponents.count > 1 else { return nil }
-        let folder = caches.appending(path: link.pathComponents[1])
+        // Named after a hash of the link, so a new topic gets a new shortcut and the topic itself stays out of folder names.
+        let folder = caches.appending(path: SHA256.hash(data: Data(link.absoluteString.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined())
         let signed = folder.appending(path: "\(name).shortcut")
         if fm.fileExists(atPath: signed.path) { return signed }
 

@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
@@ -51,9 +52,10 @@ final class Keeper {
     init(agentsWork: @escaping @MainActor () -> Bool) {
         self.agentsWork = agentsWork
         Self.removeOldGuardFiles()
-        // The topic is part of the helper's settings, so it is made before the helper is installed and turning on Wake from iPhone needs no password.
-        if Self.wakeTopic == nil {
-            UserDefaults.standard.set("awake-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), forKey: "wakeTopic")
+        // The topics are part of the helper's settings, so they are made before the helper is installed and turning on Wake from iPhone needs no password.
+        // The alert topic is random too, not named after the wake topic, so the one the iPhone subscribes to cannot wake the Mac.
+        for key in ["wakeTopic", "alertTopic"] where Self.topic(key) == nil {
+            UserDefaults.standard.set("awake-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), forKey: key)
         }
         let flag = Self.lidFlagText()
         let installed = Self.helperIsInstalled()
@@ -181,19 +183,15 @@ final class Keeper {
         let now = Date()
         if agentsWork() { lastWork = now }
         let flag = Self.lidFlagText()
-        // The helper removes the file on its own when the battery reaches the limit.
         if flag == nil { flagMade = false }
-        let wanted = lidForAgents && now.timeIntervalSince(lastWork) < Self.agentGrace ? Self.agentsMark : nil
-        var batteryLow = false
-        if let wanted {
-            if flag == wanted {
+        let wantsLid = lidForAgents && now.timeIntervalSince(lastWork) < Self.agentGrace
+        // At the battery limit the helper lets the Mac sleep. It never touches the person's files, so Awake removes its lid mode file itself.
+        let batteryLow = wantsLid && Self.batteryIsLow()
+        if wantsLid, !batteryLow {
+            if flag == Self.agentsMark {
                 flagMade = true
-            } else if Self.helperIsInstalled() {
-                if Self.batteryIsLow() {
-                    batteryLow = true
-                } else if FileManager.default.createFile(atPath: Self.lidFlag.path, contents: Data(wanted.utf8)) {
-                    flagMade = true
-                }
+            } else if Self.helperIsInstalled(), FileManager.default.createFile(atPath: Self.lidFlag.path, contents: Data(Self.agentsMark.utf8)) {
+                flagMade = true
             }
         } else if flag != nil {
             try? FileManager.default.removeItem(at: Self.lidFlag)
@@ -244,7 +242,7 @@ final class Keeper {
 
     // The helper posts "Mac is awake" here after the wake link woke the Mac. The iPhone gets it by subscribing to this topic in the ntfy app.
     var alertTopic: String? {
-        Self.wakeTopic.map { $0 + "-woke" }
+        Self.topic("alertTopic")
     }
 
     // Only installing or updating the root helper asks for the password.
@@ -304,9 +302,20 @@ final class Keeper {
     nonisolated private static let helperScriptPath = helperFolder + "/lid-guard.sh"
     nonisolated private static let helperPlistPath = "/Library/LaunchDaemons/\(helperLabel).plist"
     nonisolated private static let wakeRequestPath = helperFolder + "/wake-request"
+    // The wake topic is the only key to waking the Mac, so the helper reads it from a file only root can read, not from its arguments, which every user of the Mac can see.
+    nonisolated private static let topicsPath = helperFolder + "/topics"
 
-    nonisolated private static var wakeTopic: String? {
-        UserDefaults.standard.string(forKey: "wakeTopic").flatMap { $0.isEmpty ? nil : $0 }
+    nonisolated private static var wakeTopic: String? { topic("wakeTopic") }
+
+    // nil unless it is a topic the helper accepts: letters, digits, - and _.
+    nonisolated private static func topic(_ key: String) -> String? {
+        guard let value = UserDefaults.standard.string(forKey: key), !value.isEmpty,
+              value.unicodeScalars.allSatisfy({ $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "-" || $0 == "_") }) else { return nil }
+        return value
+    }
+
+    nonisolated private static func topicsFile() -> Data {
+        Data([wakeTopic, topic("alertTopic")].map { ($0 ?? "") + "\n" }.joined().utf8)
     }
 
     // The helper keeps the Mac awake for 10 minutes after it saw the wake link opened, the same test as its requested(), unless the battery is low. nil when it does not.
@@ -356,12 +365,16 @@ final class Keeper {
     // Lid mode: while the lid mode file exists (or a wake link was opened in the last 10 minutes), Awake runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. Awake may be gone for 30 seconds, so an update does not stop lid mode.
     // Wake from iPhone: while the remote wake file exists, it keeps a wake scheduled 5 minutes ahead. After each wake it asks ntfy.sh for new messages on the topic and, if the link was opened, keeps the Mac awake and wakes it fully.
     // It never writes to the user's files, only checks whether they exist.
+    // The topics come from a file only root can read and reach curl on its input, so no other user of the Mac sees them in ps. The last argument only marks which topics were installed.
     nonisolated private static let helperScript = """
     #!/bin/sh
-    flag="$1"; uid="$2"; limit="$3"; topic="$4"; remote="$5"
+    flag="$1"; uid="$2"; limit="$3"; remote="$4"
     dir="/Library/Application Support/Awake"; request="$dir/wake-request"; logfile="$dir/helper.log"
     held=0; gone=0; low=0; sched=""; fresh=0; quiet=0; last=$(/bin/date +%s)
+    topic=""; alert=""
+    { read -r topic; read -r alert; } 2>/dev/null < "$dir/topics"
     case "$topic" in *[!A-Za-z0-9_-]*) topic="";; esac
+    case "$alert" in *[!A-Za-z0-9_-]*) alert="";; esac
     disabled() { /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1'; }
     log() {
         [ "$(/usr/bin/stat -f %z "$logfile" 2>/dev/null || echo 0)" -gt 200000 ] && /bin/mv -f "$logfile" "$logfile.old"
@@ -383,7 +396,7 @@ final class Keeper {
     poll() {
         since=$(/usr/bin/awk '{print $2}' "$request" 2>/dev/null)
         case "$since" in ""|*[!A-Za-z0-9]*) since=$(( $(/bin/date +%s) - 600 ));; esac
-        out=$(/usr/bin/curl -fsS --max-time 8 "https://ntfy.sh/$topic/json?poll=1&since=$since" 2>/dev/null) || return 1
+        out=$(printf 'url = "https://ntfy.sh/%s/json?poll=1&since=%s"\\n' "$topic" "$since" | /usr/bin/curl -fsS --max-time 8 -K - 2>/dev/null) || return 1
         id=$(printf '%s\\n' "$out" | /usr/bin/grep '"event":"message"' | /usr/bin/tail -1 | /usr/bin/grep -Eo '"id":"[A-Za-z0-9]+"' | /usr/bin/cut -d'"' -f4)
         [ -n "$id" ] || return 0
         echo "$(/bin/date +%s) $id" > "$request"
@@ -394,13 +407,14 @@ final class Keeper {
     }
     # Tells the iPhone the Mac woke, on a second topic, since a message on the wake topic would read as another wake request.
     alert() {
+        [ -n "$alert" ] || return 0
         msg="It stays awake for 10 minutes so an agent can start."
         batt=$(/usr/bin/pmset -g batt)
         case "$batt" in *"Battery Power"*)
             pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
             [ -n "$pct" ] && [ "$pct" -le "$limit" ] && msg="The battery is at $pct%, so it does not stay awake.";;
         esac
-        /usr/bin/curl -fsS --max-time 15 -H "Title: Mac is awake" -H "Tags: computer" -d "$msg" "https://ntfy.sh/${topic}-woke" >/dev/null 2>&1 || log "wake alert not sent" &
+        printf 'url = "https://ntfy.sh/%s"\\n' "$alert" | /usr/bin/curl -fsS --max-time 15 -H "Title: Mac is awake" -H "Tags: computer" -d "$msg" -K - >/dev/null 2>&1 || log "wake alert not sent" &
     }
     requested() {
         t=$(/usr/bin/awk '{print $1}' "$request" 2>/dev/null)
@@ -445,7 +459,7 @@ final class Keeper {
                     [ -n "$pct" ] && [ "$pct" -le "$limit" ] && low=1;;
                 esac
             fi
-            if [ "$low" = 1 ]; then want=0; /bin/rm -f "$flag"; fi
+            [ "$low" = 1 ] && want=0
         else
             gone=0
         fi
@@ -465,11 +479,16 @@ final class Keeper {
     nonisolated private static func helperPlist() -> Data {
         let plist: [String: Any] = [
             "Label": helperLabel,
-            "ProgramArguments": ["/bin/sh", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), wakeTopic ?? "", remoteFlag.path],
+            "ProgramArguments": ["/bin/sh", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), remoteFlag.path, topicsStamp()],
             "RunAtLoad": true,
             "KeepAlive": true,
         ]
         return (try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)) ?? Data()
+    }
+
+    // Awake cannot read the topics file, so the plist carries a hash of it: new topics make the plist differ, and the helper is installed again.
+    nonisolated private static func topicsStamp() -> String {
+        "topics-" + SHA256.hash(data: topicsFile()).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated private static func helperIsInstalled() -> Bool {
@@ -477,20 +496,24 @@ final class Keeper {
             && FileManager.default.contents(atPath: helperPlistPath) == helperPlist()
     }
 
+    // Everything goes through the one command that runs as root, with the files' contents inside it, so nothing passes through a folder another process could change while the password dialog is open.
     nonisolated private static func installHelper() -> Bool {
-        let staging = FileManager.default.temporaryDirectory.appending(path: "awake-helper-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: staging) }
-        do {
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-            try Data(helperScript.utf8).write(to: staging.appending(path: "lid-guard.sh"))
-            try helperPlist().write(to: staging.appending(path: "helper.plist"))
-        } catch {
-            return false
+        let folder = shellQuote(helperFolder)
+        // Writes next to the file and moves it into place, in folders only root can change.
+        func put(_ data: Data, _ path: String, mode: String) -> String {
+            let new = shellQuote(path + ".new")
+            // printf is built into sh, so the contents never show up in ps as the arguments of a program.
+            return "/bin/rm -f \(new) && (umask 077; printf %s \(data.base64EncodedString()) | /usr/bin/base64 -D > \(new))"
+                + " && /usr/sbin/chown root:wheel \(new) && /bin/chmod \(mode) \(new) && /bin/mv -f \(new) \(shellQuote(path))"
         }
         let command = [
-            "/usr/bin/install -d -o root -g wheel -m 755 \(shellQuote(helperFolder))",
-            "/usr/bin/install -o root -g wheel -m 644 \(shellQuote(staging.appending(path: "lid-guard.sh").path)) \(shellQuote(helperScriptPath))",
-            "/usr/bin/install -o root -g wheel -m 644 \(shellQuote(staging.appending(path: "helper.plist").path)) \(shellQuote(helperPlistPath))",
+            "[ ! -L \(folder) ]",
+            "/usr/bin/install -d -o root -g wheel -m 755 \(folder)",
+            "/usr/sbin/chown root:wheel \(folder)",
+            "/bin/chmod 755 \(folder)",
+            put(topicsFile(), topicsPath, mode: "600"),
+            put(Data(helperScript.utf8), helperScriptPath, mode: "644"),
+            put(helperPlist(), helperPlistPath, mode: "644"),
             "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
             "/bin/launchctl bootstrap system \(shellQuote(helperPlistPath))",
         ].joined(separator: " && ")
@@ -505,9 +528,10 @@ final class Keeper {
         }
     }
 
+    // The script reaches osascript on its input, not as an argument, so the command and what it writes stay out of ps.
     nonisolated private static func runAsAdmin(_ command: String, prompt: String) -> Bool {
         let source = "do shell script \(appleScriptQuote(command)) with prompt \(appleScriptQuote(prompt)) with administrator privileges"
-        return runStatus("/usr/bin/osascript", ["-e", source]) == 0
+        return runStatus("/usr/bin/osascript", ["-"], input: Data(source.utf8)) == 0
     }
 
     // nil when there is no lid mode file. One read, so the helper removing it in between cannot make it look empty.
@@ -576,18 +600,24 @@ func run(_ path: String, _ arguments: [String]) -> String {
     runProcess(path, arguments).output
 }
 
-func runStatus(_ path: String, _ arguments: [String]) -> Int32 {
-    runProcess(path, arguments).status
+func runStatus(_ path: String, _ arguments: [String], input: Data? = nil) -> Int32 {
+    runProcess(path, arguments, input: input).status
 }
 
-private func runProcess(_ path: String, _ arguments: [String]) -> (output: String, status: Int32) {
+private func runProcess(_ path: String, _ arguments: [String], input: Data? = nil) -> (output: String, status: Int32) {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: path)
     process.arguments = arguments
     let pipe = Pipe()
     process.standardOutput = pipe
     process.standardError = FileHandle.nullDevice
+    let inputPipe = input.map { _ in Pipe() }
+    if let inputPipe { process.standardInput = inputPipe }
     do { try process.run() } catch { return ("", -1) }
+    if let input, let inputPipe {
+        try? inputPipe.fileHandleForWriting.write(contentsOf: input)
+        try? inputPipe.fileHandleForWriting.close()
+    }
     let data = (try? pipe.fileHandleForReading.readToEnd()) ?? Data()
     process.waitUntilExit()
     return (String(decoding: data, as: UTF8.self), process.terminationStatus)
