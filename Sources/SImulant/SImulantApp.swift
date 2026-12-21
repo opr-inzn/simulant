@@ -124,25 +124,23 @@ struct Panel: View {
         .frame(width: 340)
     }
 
-    // Top right, as quiet as the headers: Check for Update, or Update in the accent color once a new version is downloaded or found.
+    // Top right: a quiet check icon, or an accent pill once a new version is downloaded or found.
     private var updateLink: some View {
         Group {
             if updater.isEnabled {
                 if let version = updater.ready ?? updater.available {
-                    Button("Update") { updater.update() }
-                        .foregroundStyle(Color.accentColor)
-                        .help(updater.ready != nil ? "SImulant \(version) is downloaded. Installs it and opens SImulant again." : "SImulant \(version) is available.")
+                    Button { updater.update() } label: {
+                        Label("Update", systemImage: "arrow.down")
+                            .labelStyle(PillLabelStyle())
+                    }
+                    .help(updater.ready != nil ? "SImulant \(version) is downloaded. Installs it and opens SImulant again." : "SImulant \(version) is available.")
                 } else {
-                    Button("Check for Update") { updater.update() }
-                        .foregroundStyle(.secondary)
-                        .disabled(!updater.canCheck)
-                        .help("SImulant \(Updater.version). Asks GitHub for a newer version now.")
+                    CheckForUpdateButton(isChecking: !updater.canCheck, isShown: state.isShown) { updater.update() }
+                        .help("SImulant \(Updater.version). Check for Update")
                 }
             }
         }
-        .font(.system(size: 12, weight: .medium))
         .buttonStyle(NoPressButtonStyle())
-        .contentShape(Rectangle())
     }
 
     private func header(_ title: String) -> some View {
@@ -500,6 +498,50 @@ struct WakeLink: View {
 struct NoPressButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
+    }
+}
+
+// A circular arrow that brightens on hover and turns while Sparkle is busy checking or downloading.
+struct CheckForUpdateButton: View {
+    let isChecking: Bool
+    let isShown: Bool
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isHovered && !isChecking ? .primary : .secondary)
+                // Only while the panel is open, so a closed panel does no animation work.
+                .symbolEffect(.rotate, options: .repeating, isActive: isChecking && isShown)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(.quaternary.opacity(isHovered && !isChecking ? 1 : 0)))
+                .contentShape(Circle())
+        }
+        // The hover circle is wider than the glyph. This lets the circle reach into the margin, so the glyph itself lines up with the right edge.
+        .padding(.trailing, -3.5)
+        .disabled(isChecking)
+        .onHover { isHovered = $0 }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .accessibilityLabel("Check for Update")
+    }
+}
+
+// An accent-filled capsule for Update, so a waiting version stands out from the grey headers.
+struct PillLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 3) {
+            configuration.icon
+                .font(.system(size: 9, weight: .bold))
+            configuration.title
+                .font(.system(size: 11, weight: .semibold))
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.accentColor))
+        .contentShape(Capsule())
     }
 }
 
