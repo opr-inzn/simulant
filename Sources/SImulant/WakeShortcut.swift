@@ -7,8 +7,14 @@ enum WakeShortcut {
     static let name = "Wake Mac"
 
     // Signed once per topic and kept, so the menu is ready the next time the panel opens.
+    // One signing at a time: a panel that closes and opens again mid-signing asks again, and a second run would delete the first one's files.
+    // The queue also keeps the slow shortcuts command off Swift's shared threads.
+    private static let queue = DispatchQueue(label: "local.simulant.shortcut")
+
     static func signedFile(for link: URL) async -> URL? {
-        await Task.detached { make(link) }.value
+        await withCheckedContinuation { done in
+            queue.async { done.resume(returning: make(link)) }
+        }
     }
 
     nonisolated private static func make(_ link: URL) -> URL? {
@@ -26,12 +32,14 @@ enum WakeShortcut {
         guard let data = try? PropertyListSerialization.data(fromPropertyList: workflow(link), format: .binary, options: 0),
               (try? data.write(to: unsigned)) != nil else { return nil }
         defer { try? fm.removeItem(at: unsigned) }
-        let status = runStatus("/usr/bin/shortcuts", ["sign", "--mode", "anyone", "--input", unsigned.path, "--output", signed.path])
-        guard status == 0, fm.fileExists(atPath: signed.path) else {
+        // Apple's signing service sometimes fails a request after about 16 seconds and signs the same file when asked again, so it gets three tries.
+        for attempt in 1...3 {
+            let status = runStatus("/usr/bin/shortcuts", ["sign", "--mode", "anyone", "--input", unsigned.path, "--output", signed.path])
+            if status == 0, fm.fileExists(atPath: signed.path) { return signed }
             try? fm.removeItem(at: signed)
-            return nil
+            if attempt < 3 { Thread.sleep(forTimeInterval: 2) }
         }
-        return signed
+        return nil
     }
 
     // Get Contents of URL on the wake link, which posts the message the sleeping Mac looks for, then a notification that it was sent.
