@@ -37,6 +37,28 @@ struct Panel: View {
     @State private var showsWakeLink = false
 
     var body: some View {
+        // The window stops at the bottom of the screen, so a panel taller than that, as with the wake link open, scrolls.
+        // A ScrollView still asks for its content's full height, so the window sizes as before.
+        ScrollView {
+            content
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        // Keeps the content at the top while the window catches up with a new height. Centered, it jumped when a section folded.
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        .environment(\.panelIsShown, isShown)
+        .onChange(of: isShown) { _, shown in
+            guard !shown else { return }
+            showsDone = true
+            showsSettings = true
+            showsWakeLink = false
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .simulantPanelWillOpen)) { _ in
+            opensAtLogin = SMAppService.mainApp.status == .enabled
+            keeper.refresh()
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 VStack(alignment: .leading, spacing: 0) {
@@ -94,19 +116,6 @@ struct Panel: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .frame(width: 340)
-        // Keeps the content at the top while the window catches up with a new height. Centered, it jumped when a section folded.
-        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        .environment(\.panelIsShown, isShown)
-        .onChange(of: isShown) { _, shown in
-            guard !shown else { return }
-            showsDone = true
-            showsSettings = true
-            showsWakeLink = false
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .simulantPanelWillOpen)) { _ in
-            opensAtLogin = SMAppService.mainApp.status == .enabled
-            keeper.refresh()
-        }
     }
 
     // Top right, as quiet as the headers: Check for Update, or Update in the accent color once a new version is downloaded or found.
