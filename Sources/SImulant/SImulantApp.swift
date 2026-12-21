@@ -234,7 +234,7 @@ struct Panel: View {
                     Label("Lock Mac", systemImage: "lock")
                 }
                 Spacer()
-                Button("Quit SImulant") { NSApp.terminate(nil) }
+                Button("Quit") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             }
             .controlSize(.regular)
