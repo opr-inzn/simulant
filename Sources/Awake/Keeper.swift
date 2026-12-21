@@ -242,6 +242,11 @@ final class Keeper {
         Self.wakeTopic.flatMap { URL(string: "https://ntfy.sh/\($0)/trigger") }
     }
 
+    // The helper posts "Mac is awake" here after the wake link woke the Mac. The iPhone gets it by subscribing to this topic in the ntfy app.
+    var alertTopic: String? {
+        Self.wakeTopic.map { $0 + "-woke" }
+    }
+
     // Only installing or updating the root helper asks for the password.
     private func withHelper(_ done: @escaping @MainActor (Bool) -> Void) {
         guard !Self.helperIsInstalled() else {
@@ -384,7 +389,18 @@ final class Keeper {
         echo "$(/bin/date +%s) $id" > "$request"
         log "wake link opened ($id)"
         /usr/bin/caffeinate -u -t 5 >/dev/null 2>&1 &
+        alert
         return 0
+    }
+    # Tells the iPhone the Mac woke, on a second topic, since a message on the wake topic would read as another wake request.
+    alert() {
+        msg="It stays awake for 10 minutes so an agent can start."
+        batt=$(/usr/bin/pmset -g batt)
+        case "$batt" in *"Battery Power"*)
+            pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
+            [ -n "$pct" ] && [ "$pct" -le "$limit" ] && msg="The battery is at $pct%, so it does not stay awake.";;
+        esac
+        /usr/bin/curl -fsS --max-time 15 -H "Title: Mac is awake" -H "Tags: computer" -d "$msg" "https://ntfy.sh/${topic}-woke" >/dev/null 2>&1 || log "wake alert not sent" &
     }
     requested() {
         t=$(/usr/bin/awk '{print $1}' "$request" 2>/dev/null)

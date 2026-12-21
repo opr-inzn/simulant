@@ -156,7 +156,7 @@ struct Panel: View {
                     .disabled(keeper.isAsking)
             }
             if keeper.wakesRemotely, showsWakeLink, let link = keeper.wakeLink {
-                WakeLink(link: link)
+                WakeLink(link: link, alertTopic: keeper.alertTopic)
             }
             SwitchRow("Reconnect Wi-Fi when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
             SwitchRow("Pause agents when hot", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
@@ -336,8 +336,35 @@ struct SleepReasons: View {
 // Opening the link on the iPhone sends a message through ntfy.sh. The sleeping Mac checks for it every 5 minutes.
 struct WakeLink: View {
     let link: URL
+    let alertTopic: String?
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            linkRow
+            if let alertTopic {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("For an alert when the Mac wakes, subscribe to this topic in the ntfy app.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text(alertTopic)
+                            .font(.system(size: 11, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 0)
+                        Button("Copy Topic") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(alertTopic, forType: .string)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var linkRow: some View {
         HStack(alignment: .top, spacing: 12) {
             if let code = qrCode(link.absoluteString) {
                 Image(nsImage: code)
