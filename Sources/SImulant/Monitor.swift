@@ -6,6 +6,9 @@ import UserNotifications
 @MainActor @Observable
 final class Monitor {
     private(set) var threads: [AgentThread] = []
+    private(set) var active: [AgentThread] = []
+    private(set) var done: [AgentThread] = []
+    private(set) var keepingAwake: [AgentThread] = []
     private(set) var thermal = ProcessInfo.processInfo.thermalState
     private(set) var batteryC: Double?
     private(set) var stopped: [StoppedProc] = []
@@ -23,14 +26,6 @@ final class Monitor {
         didSet { UserDefaults.standard.set(batteryLimit, forKey: "batteryLimit") }
     }
 
-    var active: [AgentThread] { threads.filter(\.state.isActive).sorted { $0.since < $1.since } }
-    var done: [AgentThread] { Array(threads.filter { !$0.state.isActive }.sorted { $0.since > $1.since }.prefix(6)) }
-
-    // The threads that keep the Mac awake in agent lid mode. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
-    // A T3 Code thread waiting on a background command has that command still running, so it counts too.
-    var keepingAwake: [AgentThread] {
-        threads.filter { $0.state == .working || ($0.state == .waiting && ($0.source == .claudeCode || $0.pending == .tool)) }
-    }
     // Agents paused for heat continue once the Mac is cool, so they count as well.
     var agentsWork: Bool { isPaused || !keepingAwake.isEmpty }
 
@@ -62,9 +57,22 @@ final class Monitor {
 
     private func tick() async {
         let previous = threads
-        threads = await Task.detached { ThreadScanner.scan(previous: previous) }.value
-        thermal = ProcessInfo.processInfo.thermalState
-        batteryC = Self.batteryTemperature()
+        let scanned = await Task.detached { ThreadScanner.scan(previous: previous) }.value
+        if scanned != threads {
+            threads = scanned
+            let nextActive = scanned.filter(\.state.isActive).sorted { $0.since < $1.since }
+            let nextDone = Array(scanned.filter { !$0.state.isActive }.sorted { $0.since > $1.since }.prefix(6))
+            // The threads that keep the Mac awake in agent lid mode. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
+            // A T3 Code thread waiting on a background command has that command still running, so it counts too.
+            let nextKeeping = scanned.filter { $0.state == .working || ($0.state == .waiting && ($0.source == .claudeCode || $0.pending == .tool)) }
+            if nextActive != active { active = nextActive }
+            if nextDone != done { done = nextDone }
+            if nextKeeping != keepingAwake { keepingAwake = nextKeeping }
+        }
+        let nextThermal = ProcessInfo.processInfo.thermalState
+        if nextThermal != thermal { thermal = nextThermal }
+        let nextBattery = Self.batteryTemperature()
+        if nextBattery != batteryC { batteryC = nextBattery }
         checkHeat()
     }
 

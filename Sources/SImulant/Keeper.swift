@@ -14,8 +14,10 @@ final class Keeper {
     private(set) var isAsking = false
     private(set) var lidNote: String?
     private(set) var sleepLeftOff = false
+    private(set) var sleepDisabled = false
     private(set) var wifiOK = true
     private(set) var wakesRemotely = false
+    @ObservationIgnored var isPanelOpen = false
     var fixesWifi = UserDefaults.standard.object(forKey: "fixesWifi") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fixesWifi, forKey: "fixesWifi") }
     }
@@ -83,7 +85,8 @@ final class Keeper {
         // SImulant may have quit after the Mac stopped holding but before it slept, so the first tick checks the lid.
         sleepsWhenFree = !holding
         wakesRemotely = installed && Self.wakeTopic != nil && FileManager.default.fileExists(atPath: Self.remoteFlag.path)
-        sleepLeftOff = !holding && Self.sleepIsDisabled()
+        sleepDisabled = Self.sleepIsDisabled()
+        sleepLeftOff = !holding && sleepDisabled
         if UserDefaults.standard.bool(forKey: "isAwake") {
             setAwake(true)
         }
@@ -207,9 +210,11 @@ final class Keeper {
         let holds = flagMade || linkEnds != nil
         if holding, !holds { sleepsWhenFree = true }
         if holds { sleepsWhenFree = false }
-        holding = holds
+        if holding != holds { holding = holds }
+        let disabled = Self.sleepIsDisabled()
+        if sleepDisabled != disabled { sleepDisabled = disabled }
         // The helper turns sleep back on within 5 seconds. A Mac whose closed lid would put it to sleep then sleeps right away.
-        if sleepsWhenFree, !Self.sleepIsDisabled() {
+        if sleepsWhenFree, !disabled {
             sleepsWhenFree = false
             if Self.closedLidSleeps() { Task.detached { run("/usr/bin/pmset", ["sleepnow"]) } }
         }
@@ -265,7 +270,9 @@ final class Keeper {
         Task {
             _ = await Task.detached { Self.runAsAdmin("/usr/bin/pmset -a disablesleep 0", prompt: "SImulant needs your password to let the Mac sleep again.") }.value
             isAsking = false
-            sleepLeftOff = Self.sleepIsDisabled()
+            let disabled = Self.sleepIsDisabled()
+            if sleepDisabled != disabled { sleepDisabled = disabled }
+            sleepLeftOff = disabled
         }
     }
 
@@ -273,8 +280,10 @@ final class Keeper {
     func refresh() {
         updateLid()
         if sleepLeftOff {
-            sleepLeftOff = !holding && Self.sleepIsDisabled()
+            let leftOff = !holding && sleepDisabled
+            if sleepLeftOff != leftOff { sleepLeftOff = leftOff }
         }
+        guard isPanelOpen else { return }
         Task {
             let names = await Task.detached { Self.otherAppsKeepingAwake() }.value
             if names != otherHolders { otherHolders = names }

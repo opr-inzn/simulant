@@ -33,8 +33,8 @@ struct TaskIcon: View {
     }
 
     private func canvas(time: Double?) -> some View {
-        Canvas { context, size in
-            let shape = IconShape(seed: seed, center: CGPoint(x: size.width / 2, y: size.height / 2), radius: Self.size / 2)
+        let shape = IconShape.cached(seed: seed, size: Self.size + 2 * Self.margin, radius: Self.size / 2)
+        return Canvas { context, _ in
             shape.draw(in: context, color: color)
             if let time {
                 switch motion {
@@ -50,13 +50,12 @@ struct TaskIcon: View {
     private func drawLight(in context: GraphicsContext, shape: IconShape, time: Double, leg: Double) {
         let count = shape.spokes.count
         guard count > 0 else { return }
-        var random = SeededRandom(seed: seed)
-        let offset = Double(random.next(1000)) / 1000 * leg * Double(count)
+        let offset = shape.phaseFraction * leg * Double(count)
         let position = (time + offset) / leg
         let legIndex = Int(position.rounded(.down))
         let from = (legIndex % count + count) % count
         let to = (from + 1) % count
-        let route = shape.route(from: from, to: to)
+        let route = shape.routes[from]
 
         // The first fifth of each leg rests on the ring, the rest moves, slow at both ends.
         let rest = 0.2
@@ -136,8 +135,20 @@ private struct IconShape {
     static let hubHalf: CGFloat = 2.3
 
     let spokes: [Spoke]
+    let routes: [Route]
+    let phaseFraction: Double
     let squareEnds: Bool
     let center: CGPoint
+
+    @MainActor private static var cache: [String: IconShape] = [:]
+
+    @MainActor static func cached(seed: String, size: CGFloat, radius: CGFloat) -> IconShape {
+        if let existing = cache[seed] { return existing }
+        if cache.count >= 64 { cache.removeAll(keepingCapacity: true) }
+        let shape = IconShape(seed: seed, center: CGPoint(x: size / 2, y: size / 2), radius: radius)
+        cache[seed] = shape
+        return shape
+    }
 
     init(seed: String, center: CGPoint, radius: CGFloat) {
         var random = SeededRandom(seed: seed)
@@ -150,11 +161,14 @@ private struct IconShape {
         self.squareEnds = squareEnds
         self.center = center
 
+        var phaseRandom = SeededRandom(seed: seed)
+        self.phaseFraction = Double(phaseRandom.next(1000)) / 1000
+
         func point(_ origin: CGPoint, _ distance: Double, _ angle: Double) -> CGPoint {
             CGPoint(x: origin.x + distance * cos(angle), y: origin.y + distance * sin(angle))
         }
 
-        spokes = (0..<count).map { index in
+        let builtSpokes = (0..<count).map { index in
             let angle = turn + 2 * .pi * Double(index) / Double(count)
             var branches: [(CGPoint, CGPoint)] = []
             if hasBranches {
@@ -163,6 +177,10 @@ private struct IconShape {
             }
             let end = point(center, radius * 0.78, angle)
             return Spoke(angle: angle, start: Self.edge(of: center, half: Self.hubHalf, square: !squareEnds, toward: angle), armEnd: Self.edge(of: end, half: Self.ringHalf, square: squareEnds, toward: angle + .pi), end: end, branches: branches)
+        }
+        self.spokes = builtSpokes
+        self.routes = (0..<count).map { from in
+            Self.makeRoute(spokes: builtSpokes, center: center, squareEnds: squareEnds, from: from, to: (from + 1) % count)
         }
     }
 
@@ -173,7 +191,7 @@ private struct IconShape {
     }
 
     // From the middle of one end ring, in along its arm, around the hub's outline to the next arm, and out to the middle of that arm's ring.
-    func route(from: Int, to: Int) -> Route {
+    private static func makeRoute(spokes: [Spoke], center: CGPoint, squareEnds: Bool, from: Int, to: Int) -> Route {
         let a = spokes[from], b = spokes[to]
         let hubIsSquare = !squareEnds
         var sweep = b.angle - a.angle

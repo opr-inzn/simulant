@@ -23,15 +23,32 @@ build=$(git rev-list --count HEAD)
 identity=${SIMULANT_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}
 identity=${identity:--}
 
-swift build -c release
+arch=$(uname -m)
+swift build -c release -Xswiftc -Osize -Xlinker -dead_strip
 app=build/SImulant.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp .build/release/SImulant "$app/Contents/MacOS/SImulant"
+strip "$app/Contents/MacOS/SImulant"
 ditto .build/release/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
+# Slim Sparkle for a non-sandboxed, single-arch, English-only app: drop dev headers, sandbox XPC services,
+# unused localizations, and other architectures.
+sparkle_fw="$app/Contents/Frameworks/Sparkle.framework"
+sparkle="$sparkle_fw/Versions/B"
+rm -rf "$sparkle/Headers" "$sparkle/PrivateHeaders" "$sparkle/Modules" "$sparkle/XPCServices" \
+       "$sparkle_fw/Headers" "$sparkle_fw/PrivateHeaders" "$sparkle_fw/Modules" "$sparkle_fw/XPCServices"
+for lproj in "$sparkle/Resources"/*.lproj; do
+    [ "$(basename "$lproj")" = "en.lproj" ] || rm -rf "$lproj"
+done
+for bin in "$sparkle/Sparkle" "$sparkle/Autoupdate" "$sparkle/Updater.app/Contents/MacOS/Updater"; do
+    if lipo -info "$bin" 2>/dev/null | grep -q "Architectures in the fat file"; then
+        lipo -thin "$arch" "$bin" -output "$bin.thin" && mv "$bin.thin" "$bin"
+    fi
+done
 # Compile the Liquid Glass icon (Assets.car) plus an AppIcon.icns fallback. actool needs absolute paths.
 xcrun actool "$PWD/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" \
     --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon \
+    --target-device mac --skip-app-store-deployment --optimization space \
     --output-partial-info-plist "$PWD/$app/icon.plist" >/dev/null
 rm "$app/icon.plist"
 cat > "$app/Contents/Info.plist" <<EOF
@@ -64,8 +81,7 @@ if [ "$identity" = "-" ]; then
 else
     flags="--force --options runtime --sign"
     [ "$release" = 1 ] && flags="--timestamp $flags"
-    sparkle="$app/Contents/Frameworks/Sparkle.framework/Versions/B"
-    for part in XPCServices/Installer.xpc XPCServices/Downloader.xpc Autoupdate Updater.app; do
+    for part in Autoupdate Updater.app; do
         codesign $flags "$identity" "$sparkle/$part"
     done
     codesign $flags "$identity" "$app/Contents/Frameworks/Sparkle.framework"

@@ -73,6 +73,13 @@ enum ThreadScanner {
     private static let cache = ParseCache<AgentThread?>()
     private static let stepCache = ParseCache<Int?>()
     private static let museProgress = ParseCache<MuseProgress>()
+    private static let providerCache = ParseCache<[String: (name: String, driver: String)]>()
+    private static let t3RowsCache = StampCache<[[String?]]>()
+    private static let t3VibeIdsCache = StampCache<String>()
+    private static let codexRowsCache = StampCache<[[String?]]>()
+    private static let antigravitySummariesCache = StampCache<[String: [String?]]>()
+    private static let eventMsgMarker = Data("\"event_msg\"".utf8)
+    private static let setEnvelopeMarker = Data("set_envelope".utf8)
 
     // MARK: T3 Code
 
@@ -105,7 +112,15 @@ enum ThreadScanner {
           AND (r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') OR r.completed_at > ?)
         """
         let path = home.appending(path: ".t3/userdata/statev2.sqlite").path
-        guard let rows = SQLiteReader.rows(path, sql, [isoString(cutoff)]) else { return nil }
+        let stamp = SQLiteReader.stamp(path)
+        let rows: [[String?]]
+        if let stamp, let cached = t3RowsCache.get(stamp) {
+            rows = cached
+        } else {
+            guard let fresh = SQLiteReader.rows(path, sql, [isoString(cutoff)]) else { return nil }
+            if let stamp { t3RowsCache.set(stamp, fresh) }
+            rows = fresh
+        }
         let providers = t3ProviderNames()
         var latest: [String: (ordinal: Int, thread: AgentThread)] = [:]
         for row in rows {
@@ -124,6 +139,7 @@ enum ThreadScanner {
             let ended = row[4].flatMap(parseDate) ?? started
             let waitsOnCommand = state == .done && row[9] == "1" && Date().timeIntervalSince(ended) < 2 * 3600
             if waitsOnCommand { state = .waiting }
+            if !state.isActive, ended <= cutoff { continue }
             let since = state.isActive && !waitsOnCommand ? started : ended
             let instance = row[8] ?? ""
             let provider = providers[instance] ?? (name: t3DriverName(instance), driver: instance)
@@ -136,14 +152,18 @@ enum ThreadScanner {
     // The driver is kept for the icon color, with an ACP agent's instance id standing in for its driver so Mistral Vibe stays apart from other ACP agents.
     private static func t3ProviderNames() -> [String: (name: String, driver: String)] {
         let url = home.appending(path: ".t3/userdata/settings.json")
+        guard let modified = modificationDate(url.path) else { return [:] }
+        if let cached = providerCache.get(url.path, modified) { return cached }
         guard let data = try? Data(contentsOf: url),
               let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let instances = settings["providerInstances"] as? [String: [String: Any]] else { return [:] }
-        return instances.reduce(into: [:]) { names, entry in
+        let names: [String: (name: String, driver: String)] = instances.reduce(into: [:]) { names, entry in
             let name = (entry.value["displayName"] as? String)?.trimmingCharacters(in: .whitespaces)
             let driver = entry.value["driver"] as? String ?? entry.key
             names[entry.key] = (name?.isEmpty == false ? name! : t3DriverName(driver), driver == "acpRegistry" ? entry.key : driver)
         }
+        providerCache.set(url.path, modified, names)
+        return names
     }
 
     private static func t3DriverName(_ driver: String) -> String {
@@ -163,14 +183,24 @@ enum ThreadScanner {
 
     private static func codex(after cutoff: Date) -> [AgentThread]? {
         let sql = """
-        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message), rollout_path, cwd
+        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message), rollout_path, cwd, updated_at
         FROM threads
         WHERE archived = 0 AND updated_at > ? AND COALESCE(originator, '') NOT IN ('T3 Code', 't3code_desktop')
         """
         let path = home.appending(path: ".codex/state_5.sqlite").path
-        guard let rows = SQLiteReader.rows(path, sql, [String(Int(cutoff.timeIntervalSince1970))]) else { return nil }
+        let cutoffSec = Int(cutoff.timeIntervalSince1970)
+        let stamp = SQLiteReader.stamp(path)
+        let rows: [[String?]]
+        if let stamp, let cached = codexRowsCache.get(stamp) {
+            rows = cached
+        } else {
+            guard let fresh = SQLiteReader.rows(path, sql, [String(cutoffSec)]) else { return nil }
+            if let stamp { codexRowsCache.set(stamp, fresh) }
+            rows = fresh
+        }
         return rows.compactMap { row in
             guard let id = row[0], let rollout = row[2] else { return nil }
+            if let updatedAt = row[4].flatMap(Int.init), updatedAt <= cutoffSec { return nil }
             let modified = modificationDate(rollout) ?? .distantPast
             let age = Date().timeIntervalSince(modified)
             let title = firstLine(row[1] ?? "Codex thread")
@@ -181,7 +211,7 @@ enum ThreadScanner {
             var state = ThreadState.stopped
             var since = modified
             var sawTurn = false
-            for line in tailLines(rollout) {
+            for line in tailLineData(rollout) where line.range(of: eventMsgMarker) != nil {
                 guard let object = json(line), object["type"] as? String == "event_msg",
                       let type = (object["payload"] as? [String: Any])?["type"] as? String,
                       let time = (object["timestamp"] as? String).flatMap(parseDate) else { continue }
@@ -265,7 +295,7 @@ enum ThreadScanner {
         var endedTurn = false
         var cwd: String?
         var tools: [String: String] = [:]
-        for line in tailLines(file.path) {
+        for line in tailLineData(file.path) {
             guard let object = json(line), let type = object["type"] as? String else { continue }
             if object["entrypoint"] as? String == "t3-code" { return nil }
             cwd = object["cwd"] as? String ?? cwd
@@ -322,13 +352,21 @@ enum ThreadScanner {
             if modified > recent[id]?.modified ?? .distantPast { recent[id] = (path, modified) }
         }
         guard !recent.isEmpty else { return [] }
-        let ids = Array(recent.keys)
-        let sql = """
-        SELECT conversation_id, title, CASE WHEN json_valid(workspace_uris) THEN json_extract(workspace_uris, '$[0]') END, nesting_depth, killed
-        FROM conversation_summaries WHERE conversation_id IN (\(ids.map { _ in "?" }.joined(separator: ", ")))
-        """
-        guard let rows = SQLiteReader.rows(folder.appending(path: "conversation_summaries.db").path, sql, ids) else { return nil }
-        let summaries = Dictionary(rows.compactMap { row in row[0].map { ($0, row) } }, uniquingKeysWith: { first, _ in first })
+        let ids = Array(recent.keys).sorted()
+        let summariesPath = folder.appending(path: "conversation_summaries.db").path
+        let summariesStamp = SQLiteReader.stamp(summariesPath).map { "\($0)|\(ids.joined(separator: ","))" }
+        let summaries: [String: [String?]]
+        if let summariesStamp, let cached = antigravitySummariesCache.get(summariesStamp) {
+            summaries = cached
+        } else {
+            let sql = """
+            SELECT conversation_id, title, CASE WHEN json_valid(workspace_uris) THEN json_extract(workspace_uris, '$[0]') END, nesting_depth, killed
+            FROM conversation_summaries WHERE conversation_id IN (\(ids.map { _ in "?" }.joined(separator: ", ")))
+            """
+            guard let rows = SQLiteReader.rows(summariesPath, sql, ids) else { return nil }
+            summaries = Dictionary(rows.compactMap { row in row[0].map { ($0, row) } }, uniquingKeysWith: { first, _ in first })
+            if let summariesStamp { antigravitySummariesCache.set(summariesStamp, summaries) }
+        }
         let known = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         return recent.compactMap { id, file in
             let key = "antigravity:" + id
@@ -451,13 +489,21 @@ enum ThreadScanner {
         guard !candidates.isEmpty else { return [] }
         // T3 Code shows the Mistral Vibe sessions it runs itself, and keeps each one's Vibe session id as the native id of its provider thread.
         // If its database cannot be read just now, the threads stay as they were rather than showing T3 Code's sessions twice.
-        guard let t3Rows = SQLiteReader.rows(home.appending(path: ".t3/userdata/statev2.sqlite").path, """
-            SELECT provider_thread_id || ' ' || COALESCE(provider_session_id, '') || ' '
-              || COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END, '')
-            FROM orchestration_v2_projection_provider_threads
-            WHERE driver = 'acpRegistry' OR provider = 'acpRegistry'
-            """) else { return nil }
-        let t3 = t3Rows.compactMap { $0[0] }.joined(separator: "\n")
+        let t3Path = home.appending(path: ".t3/userdata/statev2.sqlite").path
+        let t3Stamp = SQLiteReader.stamp(t3Path)
+        let t3: String
+        if let t3Stamp, let cached = t3VibeIdsCache.get(t3Stamp) {
+            t3 = cached
+        } else {
+            guard let t3Rows = SQLiteReader.rows(t3Path, """
+                SELECT provider_thread_id || ' ' || COALESCE(provider_session_id, '') || ' '
+                  || COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END, '')
+                FROM orchestration_v2_projection_provider_threads
+                WHERE driver = 'acpRegistry' OR provider = 'acpRegistry'
+                """) else { return nil }
+            t3 = t3Rows.compactMap { $0[0] }.joined(separator: "\n")
+            if let t3Stamp { t3VibeIdsCache.set(t3Stamp, t3) }
+        }
         return candidates.compactMap { folder, modified in
             let id = folder.lastPathComponent
             if t3.contains(id) { return nil }
@@ -480,7 +526,7 @@ enum ThreadScanner {
         var envelope: [String: Any]?
         // The newest segment can be new and still empty, so older ones are read until one has the state.
         for segment in journalSegments(folder).reversed() where envelope == nil {
-            for line in tailLines(segment.path) where line.contains("set_envelope") {
+            for line in tailLineData(segment.path) where line.range(of: setEnvelopeMarker) != nil {
                 guard let object = json(line), object["type"] as? String == "projection_delta",
                       let delta = (object["payload"] as? [String: Any])?["delta"] as? [[String: Any]] else { continue }
                 for op in delta where op["op"] as? String == "set_envelope" { envelope = op["state"] as? [String: Any] ?? envelope }
@@ -523,19 +569,31 @@ enum ThreadScanner {
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
-    private static func tailLines(_ path: String, bytes: UInt64 = 1 << 20) -> [Substring] {
+    private static func tailLineData(_ path: String, bytes: UInt64 = 1 << 20) -> [Data] {
         guard let handle = FileHandle(forReadingAtPath: path) else { return [] }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
         let start = size > bytes ? size - bytes : 0
         try? handle.seek(toOffset: start)
-        let text = String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
-        let lines = text.split(separator: "\n")
-        return start > 0 ? Array(lines.dropFirst()) : lines
+        let data = (try? handle.readToEnd()) ?? Data()
+        guard !data.isEmpty else { return [] }
+        let newline = UInt8(ascii: "\n")
+        var lines: [Data] = []
+        var cursor = data.startIndex
+        if start > 0 {
+            guard let firstNewline = data.firstIndex(of: newline) else { return [] }
+            cursor = data.index(after: firstNewline)
+        }
+        while cursor < data.endIndex {
+            let end = data[cursor...].firstIndex(of: newline) ?? data.endIndex
+            if end > cursor { lines.append(data[cursor..<end]) }
+            cursor = end < data.endIndex ? data.index(after: end) : data.endIndex
+        }
+        return lines
     }
 
-    private static func json(_ line: Substring) -> [String: Any]? {
-        try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+    private static func json(_ line: Data) -> [String: Any]? {
+        try? JSONSerialization.jsonObject(with: line) as? [String: Any]
     }
 
     private static func modificationDate(_ path: String) -> Date? {
@@ -674,7 +732,36 @@ final class ParseCache<Value>: @unchecked Sendable {
     }
 }
 
+final class StampCache<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entry: (stamp: String, value: Value)?
+
+    func get(_ stamp: String) -> Value? {
+        lock.withLock { entry.flatMap { $0.stamp == stamp ? $0.value : nil } }
+    }
+
+    func set(_ stamp: String, _ value: Value) {
+        lock.withLock { entry = (stamp, value) }
+    }
+}
+
 enum SQLiteReader {
+    // A database's contents change only when the database file, its WAL, or its rollback journal changes.
+    static func stamp(_ path: String) -> String? {
+        let fm = FileManager.default
+        guard let main = fileStamp(path, fm: fm) else { return nil }
+        let wal = fileStamp(path + "-wal", fm: fm) ?? "0:0"
+        let journal = fileStamp(path + "-journal", fm: fm) ?? "0:0"
+        return "\(main)|\(wal)|\(journal)"
+    }
+
+    private static func fileStamp(_ path: String, fm: FileManager) -> String? {
+        guard let attrs = try? fm.attributesOfItem(atPath: path) else { return nil }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        return "\(mtime):\(size)"
+    }
+
     static func rows(_ path: String, _ sql: String, _ arguments: [String] = []) -> [[String?]]? {
         guard FileManager.default.fileExists(atPath: path) else { return [] }
         let (rows, code) = query(path, sql, arguments, mode: "mode=ro")

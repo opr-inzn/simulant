@@ -47,6 +47,7 @@ struct Panel: View {
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
         .environment(\.panelIsShown, isShown)
         .onChange(of: isShown) { _, shown in
+            keeper.isPanelOpen = shown
             guard !shown else { return }
             showsDone = true
             showsSettings = true
@@ -54,13 +55,14 @@ struct Panel: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .simulantPanelWillOpen)) { _ in
             opensAtLogin = SMAppService.mainApp.status == .enabled
+            keeper.isPanelOpen = true
             keeper.refresh()
         }
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+            TimelineView(.animation(minimumInterval: 1, paused: !isShown)) { context in
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .firstTextBaseline) {
                         header("Active")
@@ -95,7 +97,7 @@ struct Panel: View {
                 foldingHeader("Done", isOpen: $showsDone)
                 if showsDone {
                 VStack(alignment: .leading, spacing: 12) {
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                    TimelineView(.animation(minimumInterval: 30, paused: !isShown)) { context in
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(monitor.done) { thread in
                                 DoneRow(thread: thread, now: context.date)
@@ -359,7 +361,7 @@ struct SleepReasons: View {
         }
         if keeper.sleepLeftOff {
             list.append(Reason(symbol: "exclamationmark.triangle", text: "Left off when SImulant last quit", help: "SImulant quit while sleep was off and did not turn it back on.", lid: true))
-        } else if !keeper.holding, Keeper.sleepIsDisabled() {
+        } else if !keeper.holding, keeper.sleepDisabled {
             list.append(Reason(symbol: "exclamationmark.triangle", text: "Turned off outside SImulant", help: "Something ran pmset -a disablesleep 1. pmset -a disablesleep 0 turns sleep back on.", lid: true))
         }
         if keeper.isAwake {
@@ -378,9 +380,16 @@ struct SleepReasons: View {
 struct WakeLink: View {
     let link: URL
     let alertTopic: String?
+    private let qrImage: NSImage?
     @State private var shortcut: URL?
     @State private var signing = false
     @State private var attempt = 0
+
+    init(link: URL, alertTopic: String?) {
+        self.link = link
+        self.alertTopic = alertTopic
+        self.qrImage = Self.qrCode(link.absoluteString)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -411,7 +420,7 @@ struct WakeLink: View {
 
     private var linkRow: some View {
         HStack(alignment: .top, spacing: 12) {
-            if let code = qrCode(link.absoluteString) {
+            if let code = qrImage {
                 Image(nsImage: code)
                     .interpolation(.none)
                     .resizable()
@@ -471,7 +480,7 @@ struct WakeLink: View {
         }
     }
 
-    private func qrCode(_ text: String) -> NSImage? {
+    private static func qrCode(_ text: String) -> NSImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(text.utf8)
         filter.correctionLevel = "M"
