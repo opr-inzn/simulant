@@ -31,6 +31,9 @@ final class StatusController: NSObject {
         item.button?.imagePosition = .imageLeading
         updateButton()
         makePanel()
+        NotificationCenter.default.addObserver(forName: .awakePanelShouldClose, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close() }
+        }
     }
 
     private func updateButton() {
@@ -156,6 +159,7 @@ final class StatusController: NSObject {
 
 extension Notification.Name {
     static let awakePanelWillOpen = Notification.Name("awakePanelWillOpen")
+    static let awakePanelShouldClose = Notification.Name("awakePanelShouldClose")
 }
 
 final class KeyPanel: NSPanel {

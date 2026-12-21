@@ -60,9 +60,15 @@ enum ThreadScanner {
     // MARK: T3 Code
 
     private static func t3(after cutoff: Date) -> [AgentThread]? {
+        // A thread's state is its last run that started, as T3 Code shows it. A follow-up still queued behind the running turn,
+        // or one cancelled before it began, such as a message steered into that turn, leaves the running turn in charge.
+        // A thread with no started run, such as a new one still queued, falls back to its newest run.
         let sql = """
         WITH latest AS (
-          SELECT thread_id, MAX(ordinal) AS ordinal FROM orchestration_v2_projection_runs GROUP BY thread_id
+          SELECT thread_id, COALESCE(MAX(CASE WHEN status <> 'queued'
+            AND NOT (status = 'cancelled' AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.startedAt') IS NULL))
+            THEN ordinal END), MAX(ordinal)) AS ordinal
+          FROM orchestration_v2_projection_runs GROUP BY thread_id
         )
         SELECT r.thread_id, t.title, r.status, r.requested_at, r.completed_at, r.ordinal,
           EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q

@@ -337,10 +337,14 @@ struct SleepReasons: View {
 struct WakeLink: View {
     let link: URL
     let alertTopic: String?
+    @State private var shortcut: URL?
+    @State private var signing = false
+    @State private var attempt = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             linkRow
+            shortcutRow
             if let alertTopic {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("For an alert when the Mac wakes, subscribe to this topic in the ntfy app.")
@@ -384,6 +388,45 @@ struct WakeLink: View {
                     NSPasteboard.general.setString(link.absoluteString, forType: .string)
                 }
             }
+        }
+    }
+
+    // Signed as soon as the link shows, since signing takes a few seconds.
+    private var shortcutRow: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Or run it from Siri, the Action Button or Control Centre with a shortcut.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 8) {
+                Menu("Get Shortcut") {
+                    if let shortcut {
+                        Button("AirDrop to iPhone…") { WakeShortcut.airDrop(shortcut) }
+                        Button("Add to Shortcuts on This Mac") { WakeShortcut.addHere(shortcut) }
+                        Divider()
+                        Button("Show in Finder") { WakeShortcut.showInFinder(shortcut) }
+                    }
+                }
+                .fixedSize()
+                .disabled(shortcut == nil)
+                if signing {
+                    ProgressView().controlSize(.small)
+                    Text("Signing…")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else if shortcut == nil {
+                    Text("Could not sign it.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .help("Signing goes through Apple, so it needs a network connection and an iCloud account.")
+                    Button("Try Again") { attempt += 1 }
+                }
+            }
+        }
+        .task(id: "\(link.absoluteString) \(attempt)") {
+            signing = true
+            shortcut = await WakeShortcut.signedFile(for: link)
+            signing = false
         }
     }
 
