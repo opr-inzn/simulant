@@ -6,6 +6,7 @@ import SwiftUI
 final class StatusController: NSObject {
     private let keeper: Keeper
     private let monitor: Monitor
+    private let updater: Updater
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var panel: KeyPanel?
     private var host: NSHostingController<Panel>?
@@ -20,9 +21,10 @@ final class StatusController: NSObject {
     private static let gap: CGFloat = 1
     private static let radius: CGFloat = 14
 
-    init(keeper: Keeper, monitor: Monitor) {
+    init(keeper: Keeper, monitor: Monitor, updater: Updater) {
         self.keeper = keeper
         self.monitor = monitor
+        self.updater = updater
         super.init()
         item.button?.target = self
         item.button?.action = #selector(toggle)
@@ -69,7 +71,7 @@ final class StatusController: NSObject {
 
     // The panel is built once and kept, so a click only has to show it. Building the SwiftUI view on each click took about 130 ms.
     private func makePanel() {
-        let host = NSHostingController(rootView: Panel(keeper: keeper, monitor: monitor, isShown: false))
+        let host = NSHostingController(rootView: Panel(keeper: keeper, monitor: monitor, updater: updater, isShown: false))
         host.sizingOptions = .preferredContentSize
 
         let background = NSVisualEffectView()
@@ -116,7 +118,7 @@ final class StatusController: NSObject {
         left = min(max(buttonFrame.midX - Self.width / 2, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - Self.width - 8)
         bottomLimit = screen.visibleFrame.minY + 8
         isOpen = true
-        host.rootView = Panel(keeper: keeper, monitor: monitor, isShown: true)
+        host.rootView = Panel(keeper: keeper, monitor: monitor, updater: updater, isShown: true)
         host.view.layoutSubtreeIfNeeded()
         let size = host.preferredContentSize
         place(size.height > 0 ? size : NSSize(width: Self.width, height: 600))
@@ -152,7 +154,7 @@ final class StatusController: NSObject {
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
         panel?.orderOut(nil)
-        host?.rootView = Panel(keeper: keeper, monitor: monitor, isShown: false)
+        host?.rootView = Panel(keeper: keeper, monitor: monitor, updater: updater, isShown: false)
         item.button?.highlight(false)
     }
 }

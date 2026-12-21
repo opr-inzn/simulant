@@ -1,19 +1,39 @@
 #!/bin/sh
-# Usage: ./build-app.sh
+# Usage: ./build-app.sh [--release]
 # Builds build/Awake.app from the Swift package, copies it to /Applications,
 # and opens it again if it was running.
+# --release leaves /Applications alone and timestamps the signature, which notarization needs. release.sh uses it.
+#
+# Signs with the first "Developer ID Application" identity in the keychain, or AWAKE_SIGN_IDENTITY, or ad hoc when there is none.
 set -e
 cd "$(dirname "$0")"
+release=0
+[ "$1" = "--release" ] && release=1
+
+# Updates: the appcast that release.sh publishes with each GitHub release, and the public half of the key that signs them.
+# The private half stays in the keychain of whoever publishes releases (generate_keys --account awake).
+feed=https://github.com/opr-inzn/awake/releases/latest/download/appcast.xml
+public_key=NJ+b5H9aEsKk6XYGM96teplPn1qKJXPARevFoCTomHU=
+
+# The version is the latest v* tag. The build number counts commits, so it grows with every commit and Sparkle can compare builds.
+version=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')
+version=${version:-0.1}
+build=$(git rev-list --count HEAD)
+
+identity=${AWAKE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}
+identity=${identity:--}
+
 swift build -c release
 app=build/Awake.app
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp .build/release/Awake "$app/Contents/MacOS/Awake"
+ditto .build/release/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
 # Compile the Liquid Glass icon (Assets.car) plus an AppIcon.icns fallback. actool needs absolute paths.
 xcrun actool "$PWD/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" \
     --platform macosx --minimum-deployment-target 14.0 --app-icon AppIcon \
     --output-partial-info-plist "$(mktemp -d)/icon.plist" >/dev/null
-cat > "$app/Contents/Info.plist" <<'EOF'
+cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -24,15 +44,33 @@ cat > "$app/Contents/Info.plist" <<'EOF'
     <key>CFBundleIdentifier</key><string>local.awake</string>
     <key>CFBundleName</key><string>Awake</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>$version</string>
+    <key>CFBundleVersion</key><string>$build</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>
+    <key>SUFeedURL</key><string>$feed</string>
+    <key>SUPublicEDKey</key><string>$public_key</string>
+    <key>SUEnableAutomaticChecks</key><true/>
 </dict>
 </plist>
 EOF
-codesign --force --sign - "$app"
-echo "Built $app"
+
+# Sparkle's helpers are signed inside out, then the framework, then the app. Hardened runtime is what notarization asks for.
+if [ "$identity" = "-" ]; then
+    codesign --force --deep --sign - "$app"
+else
+    flags="--force --options runtime --sign"
+    [ "$release" = 1 ] && flags="--timestamp $flags"
+    sparkle="$app/Contents/Frameworks/Sparkle.framework/Versions/B"
+    for part in XPCServices/Installer.xpc XPCServices/Downloader.xpc Autoupdate Updater.app; do
+        codesign $flags "$identity" --preserve-metadata=entitlements "$sparkle/$part"
+    done
+    codesign $flags "$identity" "$app/Contents/Frameworks/Sparkle.framework"
+    codesign $flags "$identity" "$app"
+fi
+codesign --verify --deep --strict "$app"
+echo "Built $app $version ($build), signed by ${identity#Developer ID Application: }"
+[ "$release" = 1 ] && exit 0
 
 dest=/Applications/Awake.app
 was_running=0

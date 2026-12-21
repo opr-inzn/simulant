@@ -21,13 +21,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         let monitor = Monitor()
         let keeper = Keeper(agentsWork: { monitor.agentsWork })
-        status = StatusController(keeper: keeper, monitor: monitor)
+        status = StatusController(keeper: keeper, monitor: monitor, updater: Updater())
     }
 }
 
 struct Panel: View {
     let keeper: Keeper
     let monitor: Monitor
+    let updater: Updater
     var isShown = true
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
     // Sections fold again whenever the panel closes, so it always opens short.
@@ -78,6 +79,17 @@ struct Panel: View {
                 }
                 .padding(.vertical, 6)
                 }
+            }
+
+            if let version = updater.available {
+                Divider().padding(.vertical, 8)
+                HStack {
+                    Text("Awake \(version) is available.")
+                    Spacer()
+                    Button("Update") { updater.check() }
+                        .controlSize(.small)
+                }
+                .font(.system(size: 12))
             }
 
             Divider().padding(.vertical, 8)
@@ -192,6 +204,10 @@ struct Panel: View {
             if monitor.isPaused {
                 note("\(monitor.pausedCount) programs are paused. They start again after 2 minutes of cool.")
             }
+            if updater.isEnabled {
+                SwitchRow("Check for updates", isOn: Binding(get: { updater.checksAutomatically }, set: { updater.setChecksAutomatically($0) }))
+                    .help("Once a day Awake asks GitHub for a newer version and shows it here. It installs only updates signed with Awake's key.")
+            }
             SwitchRow("Open at login", isOn: Binding(get: { opensAtLogin }, set: { on in
                 do {
                     if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
@@ -204,6 +220,11 @@ struct Panel: View {
                     Label("Lock Mac", systemImage: "lock")
                 }
                 Spacer()
+                if updater.isEnabled {
+                    Button("Update…") { updater.check() }
+                        .disabled(!updater.canCheck)
+                        .help("Awake \(Updater.version). Checks for a newer version now.")
+                }
                 Button("Quit Awake") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             }
