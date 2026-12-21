@@ -221,7 +221,7 @@ struct Panel: View {
                 }
                 Spacer()
                 if updater.isEnabled {
-                    Button("Update…") { updater.check() }
+                    Button("Update") { updater.check() }
                         .disabled(!updater.canCheck)
                         .help("SImulant \(Updater.version). Checks for a newer version now.")
                 }
@@ -236,10 +236,12 @@ struct Panel: View {
         .controlSize(.small)
     }
 
+    // A note belongs to the setting above it, so it sits closer to it than the settings sit to each other.
     private func note(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+            .padding(.top, -6)
     }
 }
 
