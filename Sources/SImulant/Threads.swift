@@ -5,12 +5,15 @@ enum Source: String, Sendable {
     case t3 = "T3 Code"
     case codex = "Codex"
     case claudeCode = "Claude Code"
+    case antigravity = "Antigravity"
+    case muse = "Muse Code"
+    case vibe = "Mistral Vibe"
 
     var bundleID: String? {
         switch self {
         case .t3: "com.t3tools.t3code"
         case .codex: "com.openai.codex"
-        case .claudeCode: nil
+        case .claudeCode, .antigravity, .muse, .vibe: nil
         }
     }
 }
@@ -56,11 +59,20 @@ enum ThreadScanner {
     static func scan(previous: [AgentThread]) -> [AgentThread] {
         let cutoff = Date().addingTimeInterval(-doneWindow)
         func kept(_ source: Source) -> [AgentThread] { previous.filter { $0.source == source } }
-        return (t3(after: cutoff) ?? kept(.t3)) + (codex(after: cutoff) ?? kept(.codex)) + claudeCode(after: cutoff)
+        let threads = (t3(after: cutoff) ?? kept(.t3)) + (codex(after: cutoff) ?? kept(.codex)) + claudeCode(after: cutoff)
+            + (antigravity(after: cutoff, previous: kept(.antigravity)) ?? kept(.antigravity)) + muse(after: cutoff)
+            + (vibe(after: cutoff) ?? kept(.vibe))
+        // Files that have not changed since the cutoff are skipped, so what was learned about them is no longer needed.
+        cache.prune(before: cutoff)
+        stepCache.prune(before: cutoff)
+        museProgress.prune(before: cutoff)
+        return threads
     }
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser
-    private static let cache = ParseCache()
+    private static let cache = ParseCache<AgentThread?>()
+    private static let stepCache = ParseCache<Int?>()
+    private static let museProgress = ParseCache<MuseProgress>()
 
     // MARK: T3 Code
 
@@ -141,6 +153,7 @@ enum ThreadScanner {
         case "antigravity": "Antigravity"
         case "muse": "Muse"
         case "cursor": "Cursor"
+        case "grok": "Grok"
         case "opencode": "OpenCode"
         default: driver
         }
@@ -289,7 +302,226 @@ enum ThreadScanner {
         return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd), pending: pending)
     }
 
+    // MARK: Antigravity
+
+    // The Antigravity CLI keeps each conversation's steps in conversations/<id>.db and a summary of every conversation, with its title and folder,
+    // in conversation_summaries.db. The state comes from the steps, which are written as they happen.
+    // T3 Code runs Antigravity with its own folder, so its threads are not counted twice.
+    private static func antigravity(after cutoff: Date, previous: [AgentThread]) -> [AgentThread]? {
+        let folder = home.appending(path: ".gemini/antigravity-cli")
+        let fm = FileManager.default
+        let files = (try? fm.contentsOfDirectory(at: folder.appending(path: "conversations"), includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        // Steps reach <id>.db-wal first, so the newer of the two files says when the conversation last changed.
+        var recent: [String: (path: String, modified: Date)] = [:]
+        for file in files {
+            let name = file.lastPathComponent
+            guard name.hasSuffix(".db") || name.hasSuffix(".db-wal"),
+                  let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate, modified > cutoff else { continue }
+            let id = name.hasSuffix(".db") ? String(name.dropLast(3)) : String(name.dropLast(7))
+            let path = folder.appending(path: "conversations/\(id).db").path
+            if modified > recent[id]?.modified ?? .distantPast { recent[id] = (path, modified) }
+        }
+        guard !recent.isEmpty else { return [] }
+        let ids = Array(recent.keys)
+        let sql = """
+        SELECT conversation_id, title, CASE WHEN json_valid(workspace_uris) THEN json_extract(workspace_uris, '$[0]') END, nesting_depth, killed
+        FROM conversation_summaries WHERE conversation_id IN (\(ids.map { _ in "?" }.joined(separator: ", ")))
+        """
+        guard let rows = SQLiteReader.rows(folder.appending(path: "conversation_summaries.db").path, sql, ids) else { return nil }
+        let summaries = Dictionary(rows.compactMap { row in row[0].map { ($0, row) } }, uniquingKeysWith: { first, _ in first })
+        let known = Dictionary(previous.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return recent.compactMap { id, file in
+            let key = "antigravity:" + id
+            let summary = summaries[id]
+            // A subagent's conversation belongs to the conversation that started it.
+            if let depth = summary?[3].flatMap({ Int($0) }), depth > 0 { return nil }
+            let stale = Date().timeIntervalSince(file.modified) > staleAfter
+            let step: Int?
+            if let cached = stepCache.get(file.path, file.modified) {
+                step = cached
+            } else {
+                // Tool calls run side by side as separate steps, so a later step can finish while an earlier one still runs or waits.
+                // The conversation waits if any step waits on the user, works if any step is under way, and otherwise has the last step's outcome.
+                let sql = """
+                SELECT COALESCE((SELECT 9 FROM steps WHERE status = 9 LIMIT 1),
+                  (SELECT status FROM steps WHERE status IN (1, 2, 8, 11) LIMIT 1),
+                  (SELECT status FROM steps ORDER BY idx DESC LIMIT 1))
+                """
+                // A read that fails, such as while the database is busy, keeps the thread as it was and is tried again on the next scan.
+                guard let rows = SQLiteReader.rows(file.path, sql) else {
+                    guard let thread = known[key] else { return nil }
+                    return thread.state.isActive && stale ? thread.with(state: .stopped, since: file.modified) : thread
+                }
+                step = rows.first?[0].flatMap { Int($0) }
+                stepCache.set(file.path, file.modified, step)
+            }
+            guard let step else { return nil }
+            // Step statuses: 1 pending, 2 running, 3 done, 6 cancelled, 7 error, 8 generating, 9 waiting on the user, 10 interrupted, 11 queued.
+            var state: ThreadState = switch step {
+            case 1, 2, 8, 11: .working
+            case 9: .waiting
+            case 3: .done
+            default: .stopped
+            }
+            if summary?[4] == "1" { state = .stopped }
+            if state.isActive, stale { state = .stopped }
+            let wasActive = known[key]?.state.isActive == true
+            let since = state.isActive ? (wasActive ? known[key]!.since : Date()) : file.modified
+            let title = summary?[1].flatMap { $0.isEmpty ? nil : firstLine($0) } ?? "Antigravity conversation"
+            let workspace = summary?[2].flatMap { URL(string: $0)?.path }
+            return AgentThread(id: key, title: title, source: .antigravity, state: state, since: since, project: ProjectRoot.of(workspace))
+        }
+    }
+
+    // MARK: Muse Code
+
+    // Muse Code writes each session to sessions/<year>/<month>/<day>/<id>/session.jsonl, and a resumed session keeps writing to the folder it began in.
+    private static func muse(after cutoff: Date) -> [AgentThread] {
+        let fm = FileManager.default
+        func folders(_ url: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []).filter { !$0.lastPathComponent.hasPrefix(".") }
+        }
+        var threads: [AgentThread] = []
+        for year in folders(home.appending(path: ".local/share/muse/sessions")) {
+            for month in folders(year) {
+                for day in folders(month) {
+                    for session in folders(day) {
+                        let file = session.appending(path: "session.jsonl")
+                        guard let modified = modificationDate(file.path), modified > cutoff else { continue }
+                        let cached = cache.get(file.path, modified)
+                        let parsed = cached ?? museSession(file, modified: modified)
+                        if cached == nil { cache.set(file.path, modified, parsed) }
+                        guard var thread = parsed else { continue }
+                        if thread.state.isActive, Date().timeIntervalSince(modified) > staleAfter { thread = thread.with(state: .stopped, since: modified) }
+                        threads.append(thread)
+                    }
+                }
+            }
+        }
+        return threads
+    }
+
+    // A session file only grows, so it is read once and then only from where the last scan stopped. Long sessions run to many megabytes,
+    // and a turn's start and end can be far apart in them.
+    private static func museSession(_ file: URL, modified: Date) -> AgentThread? {
+        let id = file.deletingLastPathComponent().lastPathComponent
+        var progress = museProgress.latest(file.path) ?? MuseProgress()
+        guard let handle = FileHandle(forReadingAtPath: file.path) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        if size < progress.offset { progress = MuseProgress() }
+        if size > progress.offset, !progress.isT3 {
+            try? handle.seek(toOffset: progress.offset)
+            let data = (try? handle.readToEnd()) ?? Data()
+            // Only whole lines are read. A line still being written is read on the next scan.
+            // Lines are found in the bytes, since splitting megabytes of text by character is slow.
+            if let end = data.lastIndex(of: UInt8(ascii: "\n")) {
+                var lineStart = data.startIndex
+                while lineStart < end, !progress.isT3 {
+                    let lineEnd = data[lineStart...end].firstIndex(of: UInt8(ascii: "\n")) ?? end
+                    progress.read(data[lineStart..<lineEnd], session: id)
+                    lineStart = lineEnd + 1
+                }
+                progress.offset += UInt64(end - data.startIndex + 1)
+            }
+        }
+        museProgress.set(file.path, modified, progress)
+        // T3 Code shows the sessions it starts itself.
+        guard !progress.isT3, var state = progress.state else { return nil }
+        if state == .working, !progress.waits.isEmpty { state = .waiting }
+        let title = progress.prompt.map(firstLine) ?? progress.name ?? "Muse Code session"
+        return AgentThread(id: "muse:" + id, title: title, source: .muse, state: state, since: progress.since ?? modified, project: ProjectRoot.of(progress.cwd))
+    }
+
+    // MARK: Mistral Vibe
+
+    // Mistral Vibe keeps each session in logs/session/unified/<id>: meta.json with its folder and title, and a journal whose
+    // set_envelope records carry the whole public state of the session. When the journal is compacted, the state moves to the
+    // snapshot of the generation CURRENT names. While a session is open, active/<id>.lock.json names the process holding it.
+    private static func vibe(after cutoff: Date) -> [AgentThread]? {
+        let vibeHome = ProcessInfo.processInfo.environment["VIBE_HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) } ?? home.appending(path: ".vibe")
+        let root = vibeHome.appending(path: "logs/session")
+        let fm = FileManager.default
+        var candidates: [(folder: URL, modified: Date)] = []
+        for folder in (try? fm.contentsOfDirectory(at: root.appending(path: "unified"), includingPropertiesForKeys: nil)) ?? [] {
+            let journal = journalSegments(folder).last
+            let files = ["meta.json", "CURRENT"].map { folder.appending(path: $0).path } + (journal.map { [$0.path] } ?? [])
+            if let modified = files.compactMap(modificationDate).max(), modified > cutoff { candidates.append((folder, modified)) }
+        }
+        guard !candidates.isEmpty else { return [] }
+        // T3 Code shows the Mistral Vibe sessions it runs itself, and keeps each one's Vibe session id as the native id of its provider thread.
+        // If its database cannot be read just now, the threads stay as they were rather than showing T3 Code's sessions twice.
+        guard let t3Rows = SQLiteReader.rows(home.appending(path: ".t3/userdata/statev2.sqlite").path, """
+            SELECT provider_thread_id || ' ' || COALESCE(provider_session_id, '') || ' '
+              || COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END, '')
+            FROM orchestration_v2_projection_provider_threads
+            WHERE driver = 'acpRegistry' OR provider = 'acpRegistry'
+            """) else { return nil }
+        let t3 = t3Rows.compactMap { $0[0] }.joined(separator: "\n")
+        return candidates.compactMap { folder, modified in
+            let id = folder.lastPathComponent
+            if t3.contains(id) { return nil }
+            let cached = cache.get(folder.path, modified)
+            let parsed = cached ?? vibeSession(folder, modified: modified)
+            if cached == nil { cache.set(folder.path, modified, parsed) }
+            guard let thread = parsed, thread.state.isActive else { return parsed }
+            // A session whose process has quit, or that has been quiet too long, is no longer running.
+            let lock = jsonFile(root.appending(path: "active/\(id).lock.json"))
+            let pid = (lock?["process_id"] as? NSNumber)?.int32Value ?? 0
+            let alive = pid > 0 && (kill(pid, 0) == 0 || errno == EPERM)
+            return alive && Date().timeIntervalSince(modified) < staleAfter ? thread : thread.with(state: .stopped, since: modified)
+        }
+    }
+
+    private static func vibeSession(_ folder: URL, modified: Date) -> AgentThread? {
+        let meta = jsonFile(folder.appending(path: "meta.json")) ?? [:]
+        // A subagent's session belongs to the session that started it.
+        if meta["parent_session_id"] is String || meta["archived_at"] is String { return nil }
+        var envelope: [String: Any]?
+        // The newest segment can be new and still empty, so older ones are read until one has the state.
+        for segment in journalSegments(folder).reversed() where envelope == nil {
+            for line in tailLines(segment.path) where line.contains("set_envelope") {
+                guard let object = json(line), object["type"] as? String == "projection_delta",
+                      let delta = (object["payload"] as? [String: Any])?["delta"] as? [[String: Any]] else { continue }
+                for op in delta where op["op"] as? String == "set_envelope" { envelope = op["state"] as? [String: Any] ?? envelope }
+            }
+        }
+        if envelope == nil, let generation = jsonFile(folder.appending(path: "CURRENT"))?["generation"] as? String {
+            envelope = jsonFile(folder.appending(path: "generations/\(generation)/projection-state.json"))?["snapshot"] as? [String: Any]
+        }
+        guard let envelope, let session = envelope["session"] as? [String: Any] else { return nil }
+        let turn = envelope["latestTurn"] as? [String: Any]
+        func date(_ value: Any?) -> Date? { (value as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1000) } }
+        let state: ThreadState
+        switch (session["status"] as? [String: Any])?["type"] as? String {
+        case "running": state = .working
+        case "blocked": state = .waiting
+        case "idle": state = turn?["status"] as? String == "completed" ? .done : .stopped
+        case "archived": return nil
+        default: state = .stopped
+        }
+        // A session opened without a turn yet is not shown.
+        guard let turn else { return nil }
+        let since = state.isActive ? date(turn["startedAt"]) : date(turn["completedAt"]) ?? date(session["updatedAt"])
+        let title = [meta["title"], session["title"], session["preview"]].compactMap { $0 as? String }.first { !$0.isEmpty }.map(firstLine) ?? "Mistral Vibe session"
+        let cwd = (meta["environment"] as? [String: Any])?["working_directory"] as? String
+        return AgentThread(id: "vibe:" + folder.lastPathComponent, title: title, source: .vibe, state: state, since: since ?? modified, project: ProjectRoot.of(cwd))
+    }
+
+    private static func journalSegments(_ folder: URL) -> [URL] {
+        let journal = folder.appending(path: "journal")
+        return ((try? FileManager.default.contentsOfDirectory(atPath: journal.path)) ?? [])
+            .filter { $0.hasSuffix(".jsonl") }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            .map { journal.appending(path: $0) }
+    }
+
     // MARK: Helpers
+
+    private static func jsonFile(_ url: URL) -> [String: Any]? {
+        guard let data = FileManager.default.contents(atPath: url.path) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
 
     private static func tailLines(_ path: String, bytes: UInt64 = 1 << 20) -> [Substring] {
         guard let handle = FileHandle(forReadingAtPath: path) else { return [] }
@@ -357,30 +589,115 @@ enum ProjectRoot {
     }
 }
 
-final class ParseCache: @unchecked Sendable {
-    private let lock = NSLock()
-    private var entries: [String: (modified: Date, thread: AgentThread?)] = [:]
+// What has been read so far from a Muse Code session file.
+struct MuseProgress: Sendable {
+    var offset: UInt64 = 0
+    var isT3 = false
+    var cwd: String?
+    var prompt: String?
+    var name: String?
+    var state: ThreadState?
+    var since: Date?
+    // Approvals and questions the session is waiting on the user for.
+    var waits: Set<String> = []
 
-    func get(_ path: String, _ modified: Date) -> AgentThread?? {
-        lock.withLock { entries[path].flatMap { $0.modified == modified ? .some($0.thread) : nil } }
+    // Most lines are model and task bookkeeping, so only lines that can change what is shown are decoded.
+    private static let markers = ["runtime.session.metadata", "session.name.changed", "approval_wait.effect.terminal", "\"session.end\"",
+                                  "\"kind\":\"started\"", "\"kind\":\"terminal\"", "\"kind\":\"user_input_prompt_",
+                                  "\"kind\":\"requested\"", "\"kind\":\"decision_applied\""].map { Data($0.utf8) }
+    private static let t3Marker = Data("\"actor\":\"t3_code\"".utf8)
+
+    mutating func read(_ line: Data, session id: String) {
+        // The record type and event kind come first on each line, and some lines carry megabytes of model input after them.
+        let start = line.prefix(2048)
+        // T3 Code sets the approval mode of the sessions it starts as they open.
+        if start.range(of: Self.t3Marker) != nil { isT3 = true; return }
+        guard Self.markers.contains(where: { start.range(of: $0) != nil }) else { return }
+        guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = object["payload_type"] as? String, let payload = object["payload"] as? [String: Any] else { return }
+        let record = payload["record"] as? [String: Any]
+        let event = payload["event"] as? [String: Any]
+        let time = (object["recorded_at"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue / 1_000_000) }
+        let ownStream = (object["stream"] as? [String: Any])?["id"] as? String == id
+        switch type {
+        case "runtime.session.metadata": cwd = record?["workspace_root"] as? String ?? cwd
+        case "session.name.changed": name = payload["new_name"] as? String ?? name
+        case "runtime.session":
+            switch (payload["kind"] as? String, event?["kind"] as? String) {
+            case ("run", "started") where ownStream:
+                state = .working
+                since = time
+                waits = []
+                if prompt == nil, let text = event?["prompt"] as? String, !text.isEmpty { prompt = text }
+            case ("run", "terminal") where ownStream:
+                state = event?["terminal"] as? String == "completed" ? .done : .stopped
+                since = time
+                waits = []
+            case ("run", "user_input_prompt_requested"):
+                if let id = event?["prompt_id"] as? String { waits.insert(id) }
+            case ("run", "user_input_prompt_settled"):
+                if let id = event?["prompt_id"] as? String { waits.remove(id) }
+            case ("approval", "requested"):
+                if let id = event?["pending_action_id"] as? String { waits.insert(id) }
+            case ("approval", "decision_applied"):
+                if let id = event?["pending_action_id"] as? String { waits.remove(id) }
+            default: break
+            }
+        case "approval_wait.effect.terminal":
+            if let id = record?["pending_action_id"] as? String { waits.remove(id) }
+        case "session.end":
+            if state?.isActive == true { state = .stopped; since = time }
+        default: break
+        }
+    }
+}
+
+final class ParseCache<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String: (modified: Date, value: Value)] = [:]
+
+    func get(_ path: String, _ modified: Date) -> Value? {
+        lock.withLock { entries[path].flatMap { $0.modified == modified ? .some($0.value) : nil } }
     }
 
-    func set(_ path: String, _ modified: Date, _ thread: AgentThread?) {
-        lock.withLock { entries[path] = (modified, thread) }
+    func set(_ path: String, _ modified: Date, _ value: Value) {
+        lock.withLock { entries[path] = (modified, value) }
+    }
+
+    // The value for a path whatever its date, for a file read a part at a time.
+    func latest(_ path: String) -> Value? {
+        lock.withLock { entries[path]?.value }
+    }
+
+    func prune(before date: Date) {
+        lock.withLock { entries = entries.filter { $0.value.modified >= date } }
     }
 }
 
 enum SQLiteReader {
     static func rows(_ path: String, _ sql: String, _ arguments: [String] = []) -> [[String?]]? {
         guard FileManager.default.fileExists(atPath: path) else { return [] }
-        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
+        let (rows, code) = query(path, sql, arguments, mode: "mode=ro")
+        if let rows { return rows }
+        // A database in WAL mode cannot be opened read-only without its -shm file, which is gone when nothing has the database open.
+        // Only then, with no journal or unsaved WAL changes that an unchanging read would miss, is it read as an unchanging file.
+        let fm = FileManager.default
+        let walSize = (try? fm.attributesOfItem(atPath: path + "-wal"))?[.size] as? Int ?? 0
+        guard code & 0xff == SQLITE_CANTOPEN, !fm.fileExists(atPath: path + "-shm"), !fm.fileExists(atPath: path + "-journal"), walSize == 0 else { return nil }
+        return query(path, sql, arguments, mode: "immutable=1").rows
+    }
+
+    private static func query(_ path: String, _ sql: String, _ arguments: [String], mode: String) -> (rows: [[String?]]?, code: Int32) {
+        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return (nil, SQLITE_ERROR) }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
-        guard sqlite3_open_v2("file:\(encoded)?mode=ro", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK else { return nil }
+        let opened = sqlite3_open_v2("file:\(encoded)?\(mode)", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+        guard opened == SQLITE_OK else { return (nil, opened) }
         sqlite3_busy_timeout(db, 500)
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
-        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        let prepared = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        guard prepared == SQLITE_OK else { return (nil, prepared) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         for (index, argument) in arguments.enumerated() {
             sqlite3_bind_text(statement, Int32(index + 1), argument, -1, transient)
@@ -394,6 +711,6 @@ enum SQLiteReader {
             })
             result = sqlite3_step(statement)
         }
-        return result == SQLITE_DONE ? rows : nil
+        return result == SQLITE_DONE ? (rows, result) : (nil, result)
     }
 }

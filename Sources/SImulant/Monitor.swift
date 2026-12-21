@@ -161,11 +161,32 @@ struct StoppedProc: Codable, Sendable {
 }
 
 enum HeatTargets {
-    static let agents: Set<String> = ["claude", "codex"]
+    // agy is the Antigravity CLI, and cursor-agent is the Grok Build CLI. Muse Code runs as muse-bin-<version>.
+    static let agents: Set<String> = ["claude", "codex", "agy", "cursor-agent"]
+    // Other apps can have a program called vibe, so Mistral Vibe's only count when they are installed as Mistral Vibe.
+    static let vibe: Set<String> = ["vibe", "vibe-acp", "vibe-rs"]
     static let shells: Set<String> = ["zsh", "bash", "fish", "sh", "dash", "tmux", "screen", "login"]
 
     static func isAgent(_ proc: ProcInfo) -> Bool {
-        agents.contains(proc.name) || agents.contains(proc.comm) || proc.path.contains("/claude/versions/")
+        agents.contains(proc.name) || agents.contains(proc.comm) || proc.path.contains("/claude/versions/") || proc.name.hasPrefix("muse-bin-")
+            || (vibe.contains(proc.name) && proc.path.lowercased().contains("mistral"))
+    }
+
+    // Grok Build runs its agents in a background daemon, and Grok Bot runs its cloud agents' commands on the Mac through one.
+    // Each daemon writes its process id to a file.
+    private static func grokHosts(_ byPID: [pid_t: ProcInfo]) -> [ProcInfo] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        var pids: [pid_t] = []
+        if let text = try? String(contentsOf: home.appending(path: ".grok/agent-host-daemon/molten-daemon.pid"), encoding: .utf8),
+           let pid = text.split(whereSeparator: \.isWhitespace).first.flatMap({ pid_t($0) }) {
+            pids.append(pid)
+        }
+        if let data = try? Data(contentsOf: home.appending(path: ".grokbot/local-exec-supervisor.json")),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let pid = (object["pid"] as? NSNumber)?.int32Value {
+            pids.append(pid)
+        }
+        // A file left behind by a daemon that quit may name a process that has nothing to do with Grok.
+        return pids.compactMap { byPID[$0] }.filter { $0.path.contains("/Grok") && $0.path.contains(".app/") }
     }
 
     static func find(in procs: [ProcInfo]) -> [ProcInfo] {
@@ -173,9 +194,25 @@ enum HeatTargets {
         let children = Dictionary(grouping: procs, by: \.ppid)
         var picked: [pid_t: ProcInfo] = [:]
         var runsTart = false
+        // The Grok daemons keep the apps connected, so they keep running. The commands and tools they started are paused, while the parts of the app they start are not.
+        for host in grokHosts(byPID) {
+            let bundle = host.path.components(separatedBy: ".app/").first.map { $0 + ".app/" } ?? host.path
+            var queue = children[host.pid] ?? []
+            var seen: Set<pid_t> = [host.pid]
+            while let next = queue.popLast() {
+                guard seen.insert(next.pid).inserted else { continue }
+                queue += children[next.pid] ?? []
+                if next.name == "tart" { runsTart = true }
+                // A process whose path cannot be read may be part of the app, so it is left running.
+                if !next.path.isEmpty, !next.path.hasPrefix(bundle) { picked[next.pid] = next }
+            }
+        }
         for root in procs where isAgent(root) {
             // A shell that sees its foreground job stop puts it in the background, and after SIGCONT the job then stops itself on the first terminal read.
-            let isTerminalJob = root.hasTerminal && byPID[root.ppid].map { shells.contains($0.name.trimmingCharacters(in: ["-"])) } == true
+            // The agent can be started by a launcher in the same job, so the job's first process is the one whose parent is a shell.
+            var leader = root
+            while let parent = byPID[leader.ppid], parent.pgid == root.pgid, parent.pid != leader.pid { leader = parent }
+            let isTerminalJob = root.hasTerminal && byPID[leader.ppid].map { shells.contains($0.name.trimmingCharacters(in: ["-"])) } == true
             if !isTerminalJob { picked[root.pid] = root }
             var queue = children[root.pid] ?? []
             while let next = queue.popLast() {

@@ -1,17 +1,17 @@
 # SImulant
 
-SImulant is a macOS menu bar app for Claude Code, Codex, and T3 Code. It shows which agent threads are running or waiting and keeps your Mac awake for them, even with the lid closed.
+SImulant is a macOS menu bar app for coding agents: Claude Code, Codex, T3 Code, Antigravity, Muse Code, and Mistral Vibe. It shows which agent threads are running or waiting and keeps your Mac awake for them, even with the lid closed. It also pauses the work Grok Build and Grok Bot do on your Mac when it gets hot.
 
 Requires macOS 26 or later on Apple silicon.
 
 ## What it does
 
-- **Active and recent threads.** See which agent threads are working, waiting, or recently finished, along with their project and provider. The menu bar icon shows how many are active.
+- **Active and recent threads.** See which agent threads are working, waiting, or recently finished, along with their project and provider. The menu bar icon shows how many are active. Threads come from the Claude Code, Codex, Antigravity, Muse Code, and Mistral Vibe CLIs, the Codex app, and T3 Code with any provider it runs.
 - **Lid closed while agents work.** Keeps your Mac awake with the lid closed while an agent works, then lets it sleep 2 minutes after the last one finishes. On battery, it lets the Mac sleep at 20%.
 - **Stay awake.** Prevents idle sleep while the lid is open. Closing the lid still puts the Mac to sleep.
 - **Why the Mac is awake.** Shows what is keeping your Mac awake: active agents, a Wake from iPhone request, Stay awake, or other apps.
 - **Wake from iPhone.** Wake a sleeping Mac within about 5 minutes using a link or a "Wake Mac" shortcut, and keep it awake for 10 minutes so an agent can start.
-- **Pause agents when hot.** When macOS reports the Mac is hot, or the battery reaches a temperature you choose, SImulant pauses running `claude` and `codex` processes (and their child processes) and resumes them after 2 minutes once the Mac cools down.
+- **Pause agents when hot.** When macOS reports the Mac is hot, or the battery reaches a temperature you choose, SImulant pauses running Claude Code, Codex, Antigravity, Muse Code, and Mistral Vibe processes (and their child processes), plus the commands Grok Build and Grok Bot run on your Mac, and resumes them after 2 minutes once the Mac cools down.
 - **Reconnect Wi-Fi.** Turns Wi-Fi off and back on if Wi-Fi drops with no internet for a minute while SImulant is keeping the Mac awake.
 - **Lock Mac.** Lock the screen from the panel.
 
@@ -59,6 +59,10 @@ SImulant reads local agent state on your Mac, read-only:
 - `~/.claude*/projects`
 - `~/.codex/state_5.sqlite` (and the session files it points to)
 - `~/.t3/userdata`
+- `~/.gemini/antigravity-cli` (conversation titles, folders, and step status)
+- `~/.local/share/muse/sessions`
+- `~/.vibe/logs/session`
+- `~/.grok/agent-host-daemon/molten-daemon.pid` and `~/.grokbot/local-exec-supervisor.json` (only to find Grok's background processes when the Mac is hot)
 
 Nothing it reads leaves your Mac.
 

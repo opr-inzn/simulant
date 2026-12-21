@@ -573,7 +573,7 @@ struct DoneRow: View {
 
 extension AgentThread {
     var iconSeed: String { project.isEmpty ? source.rawValue : project }
-    // A T3 Code thread names the provider it runs on; a thread in Codex or Claude Code is its own provider.
+    // A T3 Code thread names the provider it runs on; a thread in Codex, Claude Code, Antigravity, Muse Code or Mistral Vibe is its own provider.
     var providerName: String { provider.isEmpty ? source.rawValue : provider }
 }
 
@@ -583,13 +583,18 @@ extension AgentThread {
         let family = switch source {
         case .codex: "codex"
         case .claudeCode: "claudeAgent"
-        case .t3: driver.lowercased()
+        case .antigravity: "antigravity"
+        case .muse: "muse"
+        case .vibe: "mistral"
+        // T3 Code runs Grok Build on its Cursor driver, so the name it gives the provider tells them apart.
+        case .t3: (driver + " " + provider).lowercased()
         }
         if family.hasPrefix("claude") { return Color(red: 0.98, green: 0.62, blue: 0.26) }
         if family.hasPrefix("codex") { return Color(red: 0.70, green: 0.52, blue: 0.98) }
         if family.hasPrefix("antigravity") { return Color(red: 0.40, green: 0.82, blue: 0.48) }
         if family.hasPrefix("muse") { return Color(red: 0.42, green: 0.60, blue: 0.98) }
-        if family.contains("mistral") { return Color(red: 0.96, green: 0.78, blue: 0.28) }
+        if family.contains("mistral") || family.contains("vibe") { return Color(red: 0.96, green: 0.78, blue: 0.28) }
+        if family.contains("grok") { return Color(red: 0.80, green: 0.82, blue: 0.86) }
         let others = [Color(red: 0.96, green: 0.45, blue: 0.66), Color(red: 0.30, green: 0.80, blue: 0.86), Color(red: 0.72, green: 0.84, blue: 0.36)]
         var random = SeededRandom(seed: family)
         return others[random.next(others.count)]
