@@ -13,7 +13,7 @@ enum WakeShortcut {
 
     nonisolated private static func make(_ link: URL) -> URL? {
         let fm = FileManager.default
-        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "local.awake/Shortcut")
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appending(path: "local.simulant/Shortcut")
         // Named after a hash of the link, so a new topic gets a new shortcut and the topic itself stays out of folder names.
         let folder = caches.appending(path: SHA256.hash(data: Data(link.absoluteString.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined())
         let signed = folder.appending(path: "\(name).shortcut")
@@ -63,19 +63,19 @@ enum WakeShortcut {
 
     // The AirDrop window would open behind the panel, so the panel closes first.
     @MainActor static func airDrop(_ file: URL) {
-        NotificationCenter.default.post(name: .awakePanelShouldClose, object: nil)
+        NotificationCenter.default.post(name: .simulantPanelShouldClose, object: nil)
         NSApp.activate()
         NSSharingService(named: .sendViaAirDrop)?.perform(withItems: [file])
     }
 
     // Shortcuts asks to add it. With iCloud sync on in Shortcuts, it then reaches the iPhone too.
     @MainActor static func addHere(_ file: URL) {
-        NotificationCenter.default.post(name: .awakePanelShouldClose, object: nil)
+        NotificationCenter.default.post(name: .simulantPanelShouldClose, object: nil)
         NSWorkspace.shared.open(file)
     }
 
     @MainActor static func showInFinder(_ file: URL) {
-        NotificationCenter.default.post(name: .awakePanelShouldClose, object: nil)
+        NotificationCenter.default.post(name: .simulantPanelShouldClose, object: nil)
         NSWorkspace.shared.activateFileViewerSelecting([file])
     }
 }

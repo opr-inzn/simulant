@@ -36,7 +36,7 @@ final class Monitor {
 
     private var coolSince: Date?
     private let stoppedURL: URL = {
-        let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Awake")
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Simulant")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appending(path: "paused.json")
     }()

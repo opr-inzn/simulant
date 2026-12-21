@@ -33,7 +33,7 @@ final class StatusController: NSObject {
         item.button?.imagePosition = .imageLeading
         updateButton()
         makePanel()
-        NotificationCenter.default.addObserver(forName: .awakePanelShouldClose, object: nil, queue: .main) { [weak self] _ in
+        NotificationCenter.default.addObserver(forName: .simulantPanelShouldClose, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.close() }
         }
     }
@@ -41,7 +41,7 @@ final class StatusController: NSObject {
     private func updateButton() {
         withObservationTracking {
             if let warning = keeper.sleepLeftOff ? "exclamationmark.triangle" : monitor.isPaused ? "thermometer.high" : nil {
-                item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "Awake")?
+                item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "Simulant")?
                     .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular, scale: .large))
             } else {
                 item.button?.image = MenuBarIcon.image
@@ -111,7 +111,7 @@ final class StatusController: NSObject {
         guard let button = item.button, let buttonWindow = button.window, let screen = buttonWindow.screen else { return }
         if panel == nil { makePanel() }
         guard let panel, let host else { return }
-        NotificationCenter.default.post(name: .awakePanelWillOpen, object: nil)
+        NotificationCenter.default.post(name: .simulantPanelWillOpen, object: nil)
 
         let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         top = min(buttonFrame.minY, screen.visibleFrame.maxY) - Self.gap
@@ -125,7 +125,7 @@ final class StatusController: NSObject {
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
 
-        // Since macOS 26 Control Centre draws the menu bar items, so a click on Awake's own icon can arrive here too. The button's action handles that click.
+        // Since macOS 26 Control Centre draws the menu bar items, so a click on Simulant's own icon can arrive here too. The button's action handles that click.
         outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             let location = NSEvent.mouseLocation
             Task { @MainActor in
@@ -160,8 +160,8 @@ final class StatusController: NSObject {
 }
 
 extension Notification.Name {
-    static let awakePanelWillOpen = Notification.Name("awakePanelWillOpen")
-    static let awakePanelShouldClose = Notification.Name("awakePanelShouldClose")
+    static let simulantPanelWillOpen = Notification.Name("simulantPanelWillOpen")
+    static let simulantPanelShouldClose = Notification.Name("simulantPanelShouldClose")
 }
 
 final class KeyPanel: NSPanel {
@@ -202,7 +202,7 @@ enum MenuBarIcon {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "Awake"
+        image.accessibilityDescription = "Simulant"
         return image
     }()
 }
