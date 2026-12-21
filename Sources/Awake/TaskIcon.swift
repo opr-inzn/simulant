@@ -187,24 +187,38 @@ private struct IconShape {
         return Route(points)
     }
 
+    static let ringLine: CGFloat = 1.2
+    static let hubLine: CGFloat = 1.3
+
     func draw(in context: GraphicsContext, color: Color) {
         let style = StrokeStyle(lineWidth: 1.2, lineCap: .round)
-        for spoke in spokes {
-            var line = Path()
-            line.move(to: spoke.start)
-            line.addLine(to: spoke.armEnd)
-            for (from, to) in spoke.branches {
-                line.move(to: from)
-                line.addLine(to: to)
-            }
-            context.stroke(line, with: .color(color), style: style)
-            let half = Self.ringHalf
-            let dot = CGRect(x: spoke.end.x - half, y: spoke.end.y - half, width: 2 * half, height: 2 * half)
-            context.stroke(squareEnds ? Path(dot) : Path(ellipseIn: dot), with: .color(color), lineWidth: 1.2)
+        func box(_ middle: CGPoint, _ half: CGFloat) -> CGRect {
+            CGRect(x: middle.x - half, y: middle.y - half, width: 2 * half, height: 2 * half)
         }
-        let half = Self.hubHalf
-        let core = CGRect(x: center.x - half, y: center.y - half, width: 2 * half, height: 2 * half)
-        context.stroke(squareEnds ? Path(ellipseIn: core) : Path(core), with: .color(color), lineWidth: 1.3)
+        func outline(_ rect: CGRect, square: Bool) -> Path {
+            square ? Path(rect) : Path(ellipseIn: rect)
+        }
+        context.drawLayer { layer in
+            for spoke in spokes {
+                var line = Path()
+                line.move(to: spoke.start)
+                line.addLine(to: spoke.armEnd)
+                for (from, to) in spoke.branches {
+                    line.move(to: from)
+                    line.addLine(to: to)
+                }
+                layer.stroke(line, with: .color(color), style: style)
+                layer.stroke(outline(box(spoke.end, Self.ringHalf), square: squareEnds), with: .color(color), lineWidth: Self.ringLine)
+            }
+            layer.stroke(outline(box(center, Self.hubHalf), square: !squareEnds), with: .color(color), lineWidth: Self.hubLine)
+
+            // The holes are cut out last, so an arm's rounded end or a branch that meets a ring at a slant never eats into them and each stays a clean square or circle.
+            layer.blendMode = .destinationOut
+            for spoke in spokes {
+                layer.fill(outline(box(spoke.end, Self.ringHalf - Self.ringLine / 2), square: squareEnds), with: .color(.black))
+            }
+            layer.fill(outline(box(center, Self.hubHalf - Self.hubLine / 2), square: !squareEnds), with: .color(.black))
+        }
     }
 }
 
