@@ -113,6 +113,12 @@ final class Keeper {
         watchAgents()
 
         Task { [weak self] in
+            let names = await Task.detached { Self.otherAppsKeepingAwake() }.value
+            guard let self, names != self.otherHolders else { return }
+            self.otherHolders = names
+        }
+
+        Task { [weak self] in
             while true {
                 try? await Task.sleep(for: .seconds(10))
                 guard let self else { return }

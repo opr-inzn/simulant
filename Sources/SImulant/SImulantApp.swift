@@ -29,8 +29,8 @@ struct Panel: View {
     let keeper: Keeper
     let monitor: Monitor
     let updater: Updater
-    var isShown = true
-    @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
+    let state: PanelState
+    @State private var opensAtLogin = false
     // Done and Settings open expanded, and open again whenever the panel closes. The wake link folds away.
     @State private var showsDone = true
     @State private var showsSettings = true
@@ -45,24 +45,28 @@ struct Panel: View {
         .scrollBounceBehavior(.basedOnSize)
         // Keeps the content at the top while the window catches up with a new height. Centered, it jumped when a section folded.
         .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
-        .environment(\.panelIsShown, isShown)
-        .onChange(of: isShown) { _, shown in
+        .environment(\.panelIsShown, state.isShown)
+        .onChange(of: state.isShown) { _, shown in
             keeper.isPanelOpen = shown
-            guard !shown else { return }
-            showsDone = true
-            showsSettings = true
-            showsWakeLink = false
+            if shown {
+                Task {
+                    let enabled = await Task.detached { SMAppService.mainApp.status == .enabled }.value
+                    if opensAtLogin != enabled { opensAtLogin = enabled }
+                }
+            } else {
+                showsDone = true
+                showsSettings = true
+                showsWakeLink = false
+            }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .simulantPanelWillOpen)) { _ in
-            opensAtLogin = SMAppService.mainApp.status == .enabled
-            keeper.isPanelOpen = true
-            keeper.refresh()
+        .task {
+            opensAtLogin = await Task.detached { SMAppService.mainApp.status == .enabled }.value
         }
     }
 
     private var content: some View {
         VStack(alignment: .leading, spacing: 0) {
-            TimelineView(.animation(minimumInterval: 1, paused: !isShown)) { context in
+            TimelineView(.animation(minimumInterval: 1, paused: !state.isShown)) { context in
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .firstTextBaseline) {
                         header("Active")
@@ -97,7 +101,7 @@ struct Panel: View {
                 foldingHeader("Done", isOpen: $showsDone)
                 if showsDone {
                 VStack(alignment: .leading, spacing: 12) {
-                    TimelineView(.animation(minimumInterval: 30, paused: !isShown)) { context in
+                    TimelineView(.animation(minimumInterval: 30, paused: !state.isShown)) { context in
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(monitor.done) { thread in
                                 DoneRow(thread: thread, now: context.date)

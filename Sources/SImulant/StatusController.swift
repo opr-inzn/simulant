@@ -2,11 +2,17 @@ import AppKit
 import Observation
 import SwiftUI
 
+@MainActor @Observable
+final class PanelState {
+    var isShown = false
+}
+
 @MainActor
 final class StatusController: NSObject {
     private let keeper: Keeper
     private let monitor: Monitor
     private let updater: Updater
+    private let panelState = PanelState()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var panel: KeyPanel?
     private var host: NSHostingController<Panel>?
@@ -71,7 +77,7 @@ final class StatusController: NSObject {
 
     // The panel is built once and kept, so a click only has to show it. Building the SwiftUI view on each click took about 130 ms.
     private func makePanel() {
-        let host = NSHostingController(rootView: Panel(keeper: keeper, monitor: monitor, updater: updater, isShown: false))
+        let host = NSHostingController(rootView: Panel(keeper: keeper, monitor: monitor, updater: updater, state: panelState))
         host.sizingOptions = .preferredContentSize
 
         let background = NSVisualEffectView()
@@ -90,6 +96,7 @@ final class StatusController: NSObject {
         panel.backgroundColor = .clear
         panel.hasShadow = true
         panel.level = .popUpMenu
+        panel.animationBehavior = .none
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
@@ -99,6 +106,7 @@ final class StatusController: NSObject {
         self.host = host
         self.panel = panel
         host.view.frame = NSRect(x: 0, y: 0, width: Self.width, height: 400)
+        host.view.layoutSubtreeIfNeeded()
         sizeObservation = host.observe(\.preferredContentSize, options: [.new]) { [weak self] controller, _ in
             MainActor.assumeIsolated {
                 guard let self, self.isOpen else { return }
@@ -111,17 +119,20 @@ final class StatusController: NSObject {
         guard let button = item.button, let buttonWindow = button.window, let screen = buttonWindow.screen else { return }
         if panel == nil { makePanel() }
         guard let panel, let host else { return }
-        NotificationCenter.default.post(name: .simulantPanelWillOpen, object: nil)
 
         let buttonFrame = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
         top = min(buttonFrame.minY, screen.visibleFrame.maxY) - Self.gap
         left = min(max(buttonFrame.midX - Self.width / 2, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - Self.width - 8)
         bottomLimit = screen.visibleFrame.minY + 8
         isOpen = true
-        host.rootView = Panel(keeper: keeper, monitor: monitor, updater: updater, isShown: true)
+        keeper.isPanelOpen = true
+        keeper.refresh()
+        panelState.isShown = true
         host.view.layoutSubtreeIfNeeded()
-        let size = host.preferredContentSize
-        place(size.height > 0 ? size : NSSize(width: Self.width, height: 600))
+        let measured = host.sizeThatFits(in: CGSize(width: Self.width, height: .greatestFiniteMagnitude))
+        let size = measured.height > 0 ? measured : host.preferredContentSize
+        place(size)
+        host.view.layoutSubtreeIfNeeded()
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
 
@@ -129,7 +140,7 @@ final class StatusController: NSObject {
         outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             let location = NSEvent.mouseLocation
             Task { @MainActor in
-                guard let self, !self.isOnButton(location) else { return }
+                guard let self, self.isOpen, !self.isOnButton(location) else { return }
                 self.close()
             }
         }
@@ -154,13 +165,12 @@ final class StatusController: NSObject {
         if let outsideClicks { NSEvent.removeMonitor(outsideClicks) }
         outsideClicks = nil
         panel?.orderOut(nil)
-        host?.rootView = Panel(keeper: keeper, monitor: monitor, updater: updater, isShown: false)
+        panelState.isShown = false
         item.button?.highlight(false)
     }
 }
 
 extension Notification.Name {
-    static let simulantPanelWillOpen = Notification.Name("simulantPanelWillOpen")
     static let simulantPanelShouldClose = Notification.Name("simulantPanelShouldClose")
 }
 
