@@ -41,7 +41,7 @@ final class StatusController: NSObject {
     private func updateButton() {
         withObservationTracking {
             if let warning = keeper.sleepLeftOff ? "exclamationmark.triangle" : monitor.isPaused ? "thermometer.high" : nil {
-                item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "Simulant")?
+                item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "SImulant")?
                     .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular, scale: .large))
             } else {
                 item.button?.image = MenuBarIcon.image
@@ -125,7 +125,7 @@ final class StatusController: NSObject {
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
 
-        // Since macOS 26 Control Centre draws the menu bar items, so a click on Simulant's own icon can arrive here too. The button's action handles that click.
+        // Since macOS 26 Control Centre draws the menu bar items, so a click on SImulant's own icon can arrive here too. The button's action handles that click.
         outsideClicks = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             let location = NSEvent.mouseLocation
             Task { @MainActor in
@@ -202,7 +202,7 @@ enum MenuBarIcon {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "Simulant"
+        image.accessibilityDescription = "SImulant"
         return image
     }()
 }

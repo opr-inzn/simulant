@@ -1,4 +1,4 @@
-# Simulant
+# SImulant
 
 A menu bar app for macOS that keeps coding agents running. It shows which Claude Code, Codex and T3 Code threads are working or waiting, and keeps the Mac awake for them, even with the lid closed.
 
@@ -11,38 +11,38 @@ Requires macOS 14 or later on Apple silicon.
 - **Stay awake.** Keeps the Mac from sleeping when idle, like `caffeinate`. Closing the lid still puts it to sleep.
 - **Why the Mac is not sleeping.** The panel lists what keeps the Mac awake: agents, the wake link, Stay awake, and other apps that hold a sleep assertion.
 - **Wake from iPhone.** A link (or a "Wake Mac" shortcut) that wakes the sleeping Mac within about 5 minutes and keeps it awake for 10 minutes so an agent can start.
-- **Pause agents when hot.** When macOS reports the Mac as hot, or the battery passes a temperature you pick, Simulant stops the agent processes (`claude`, `codex` and their children) and continues them after 2 minutes of cool.
+- **Pause agents when hot.** When macOS reports the Mac as hot, or the battery passes a temperature you pick, SImulant stops the agent processes (`claude`, `codex` and their children) and continues them after 2 minutes of cool.
 - **Reconnect Wi-Fi.** Turns Wi-Fi off and on when the Mac has had no internet for a minute while it is kept awake.
 - **Lock Mac** from the panel.
 
 ## Install
 
-Download `Simulant-<version>.zip` from the [latest release](https://github.com/opr-inzn/simulant/releases/latest), unzip it and move `Simulant.app` to Applications. Releases are signed with a Developer ID and notarized by Apple.
+Download `SImulant-<version>.zip` from the [latest release](https://github.com/opr-inzn/simulant/releases/latest), unzip it and move `SImulant.app` to Applications. Releases are signed with a Developer ID and notarized by Apple.
 
-Simulant updates itself through [Sparkle](https://sparkle-project.org). Once a day it checks the latest GitHub release and shows a new version in the panel; Settings has the switch and an Update button. It installs an update only when the file carries a valid signature from Simulant's update key.
+SImulant updates itself through [Sparkle](https://sparkle-project.org). Once a day it checks the latest GitHub release and shows a new version in the panel; Settings has the switch and an Update button. It installs an update only when the file carries a valid signature from SImulant's update key.
 
 ## The root helper
 
-Keeping a Mac awake with its lid closed takes `pmset -a disablesleep 1`, which needs root. The first time you turn on lid mode or Wake from iPhone, Simulant asks for your password once and installs a small shell script as a launch daemon:
+Keeping a Mac awake with its lid closed takes `pmset -a disablesleep 1`, which needs root. The first time you turn on lid mode or Wake from iPhone, SImulant asks for your password once and installs a small shell script as a launch daemon:
 
 - `/Library/LaunchDaemons/local.simulant.lidguard.plist`
-- `/Library/Application Support/Simulant/lid-guard.sh`, the script, which is also readable in [`Keeper.swift`](Sources/Simulant/Keeper.swift)
-- `/Library/Application Support/Simulant/topics`, the Wake from iPhone topics, readable only by root
+- `/Library/Application Support/SImulant/lid-guard.sh`, the script, which is also readable in [`Keeper.swift`](Sources/SImulant/Keeper.swift)
+- `/Library/Application Support/SImulant/topics`, the Wake from iPhone topics, readable only by root
 
-The helper turns sleep off only while Simulant is running and has asked for it, and turns it back on otherwise. It never writes to your files. A new version of Simulant whose helper differs asks for the password again.
+The helper turns sleep off only while SImulant is running and has asked for it, and turns it back on otherwise. It never writes to your files. A new version of SImulant whose helper differs asks for the password again.
 
 To remove it:
 
 ```sh
 sudo launchctl bootout system/local.simulant.lidguard
 sudo rm -f /Library/LaunchDaemons/local.simulant.lidguard.plist
-sudo rm -rf "/Library/Application Support/Simulant"
+sudo rm -rf "/Library/Application Support/SImulant"
 sudo pmset -a disablesleep 0
 ```
 
 ## Wake from iPhone
 
-The Mac schedules a wake every 5 minutes and asks [ntfy.sh](https://ntfy.sh) whether the wake link was opened. Opening the link on the iPhone posts a message to a random topic that only this Mac knows. Simulant can also make a "Wake Mac" shortcut for Siri, the Action Button or the Lock Screen.
+The Mac schedules a wake every 5 minutes and asks [ntfy.sh](https://ntfy.sh) whether the wake link was opened. Opening the link on the iPhone posts a message to a random topic that only this Mac knows. SImulant can also make a "Wake Mac" shortcut for Siri, the Action Button or the Lock Screen.
 
 The topic in the link is the only thing that protects it: **anyone who has the link can wake your Mac** and keep it awake for 10 minutes. Treat it like a password. Don't paste it into chats, since apps that fetch link previews open it too.
 
@@ -50,7 +50,7 @@ To hear when the Mac woke, subscribe to the second topic shown under the link in
 
 ## Privacy
 
-Simulant reads local state to find agent threads, read-only: `~/.claude*/projects`, `~/.codex/state_5.sqlite` and `~/.t3/userdata`. Nothing it reads leaves the Mac.
+SImulant reads local state to find agent threads, read-only: `~/.claude*/projects`, `~/.codex/state_5.sqlite` and `~/.t3/userdata`. Nothing it reads leaves the Mac.
 
 It connects to:
 
@@ -66,7 +66,7 @@ Needs Xcode 26 or later, for the Liquid Glass app icon.
 ./build-app.sh
 ```
 
-This builds `build/Simulant.app`, copies it to `/Applications` and reopens Simulant if it was running. It signs with the first Developer ID Application certificate in your keychain, or `SIMULANT_SIGN_IDENTITY`, or ad hoc when there is none.
+This builds `build/SImulant.app`, copies it to `/Applications` and reopens SImulant if it was running. It signs with the first Developer ID Application certificate in your keychain, or `SIMULANT_SIGN_IDENTITY`, or ad hoc when there is none.
 
 ## Release
 

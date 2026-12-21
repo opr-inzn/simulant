@@ -1,6 +1,6 @@
 #!/bin/sh
 # Usage: ./build-app.sh [--release]
-# Builds build/Simulant.app from the Swift package, copies it to /Applications,
+# Builds build/SImulant.app from the Swift package, copies it to /Applications,
 # and opens it again if it was running.
 # --release leaves /Applications alone and timestamps the signature, which notarization needs. release.sh uses it.
 #
@@ -24,10 +24,10 @@ identity=${SIMULANT_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | 
 identity=${identity:--}
 
 swift build -c release
-app=build/Simulant.app
+app=build/SImulant.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
-cp .build/release/Simulant "$app/Contents/MacOS/Simulant"
+cp .build/release/SImulant "$app/Contents/MacOS/SImulant"
 ditto .build/release/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
 # Compile the Liquid Glass icon (Assets.car) plus an AppIcon.icns fallback. actool needs absolute paths.
 xcrun actool "$PWD/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" \
@@ -39,11 +39,11 @@ cat > "$app/Contents/Info.plist" <<EOF
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleExecutable</key><string>Simulant</string>
+    <key>CFBundleExecutable</key><string>SImulant</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleIconName</key><string>AppIcon</string>
     <key>CFBundleIdentifier</key><string>local.simulant</string>
-    <key>CFBundleName</key><string>Simulant</string>
+    <key>CFBundleName</key><string>SImulant</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$build</string>
@@ -73,14 +73,14 @@ codesign --verify --deep --strict "$app"
 echo "Built $app $version ($build), signed by ${identity#Developer ID Application: }"
 [ "$release" = 1 ] && exit 0
 
-dest=/Applications/Simulant.app
+dest=/Applications/SImulant.app
 was_running=0
-if pgrep -u "$(id -u)" -xq Simulant; then
+if pgrep -u "$(id -u)" -xq SImulant; then
     was_running=1
     osascript -e 'quit app id "local.simulant"' >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$(id -u)" -xq Simulant || break; sleep 0.5; done
-    pkill -u "$(id -u)" -x Simulant || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$(id -u)" -xq Simulant || break; sleep 0.5; done
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$(id -u)" -xq SImulant || break; sleep 0.5; done
+    pkill -u "$(id -u)" -x SImulant || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u "$(id -u)" -xq SImulant || break; sleep 0.5; done
 fi
 rm -rf "$dest"
 ditto "$app" "$dest"

@@ -4,7 +4,7 @@ import Sparkle
 
 // Updates come from the appcast at SUFeedURL in Info.plist, published with each GitHub release by release.sh.
 // Sparkle installs an update only when its EdDSA signature matches SUPublicEDKey, so a changed release file is refused.
-// Simulant lives in the menu bar, so an update found by the daily check does not take focus. The panel shows it instead, and the person opens it from there.
+// SImulant lives in the menu bar, so an update found by the daily check does not take focus. The panel shows it instead, and the person opens it from there.
 @MainActor
 @Observable
 final class Updater: NSObject, SPUStandardUserDriverDelegate {

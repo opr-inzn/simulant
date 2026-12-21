@@ -30,7 +30,7 @@ final class Keeper {
     private var lastWifiFix = Date.distantPast
     private let agentsWork: @MainActor () -> Bool
     private(set) var lastWork = Date.distantPast
-    // Simulant made the lid mode file and expects it to be there.
+    // SImulant made the lid mode file and expects it to be there.
     private(set) var flagMade = false
     // Sleep is off with the lid closed, because of the lid mode file or a wake link.
     private(set) var holding = false
@@ -41,10 +41,10 @@ final class Keeper {
     private var sleepsWhenFree = false
     // Agents pause between steps, so agent lid mode lasts this long after the last one stopped working.
     nonisolated static let agentGrace: TimeInterval = 120
-    // The lid mode file holds this text while an agent works. Earlier versions of Simulant left it empty, and Simulant replaces such a file.
+    // The lid mode file holds this text while an agent works. Earlier versions of SImulant left it empty, and SImulant replaces such a file.
     nonisolated private static let agentsMark = "agents"
     nonisolated private static let folder: URL = {
-        let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/Simulant")
+        let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/SImulant")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder
     }()
@@ -75,19 +75,19 @@ final class Keeper {
         for key in ["lidMode", "agentLid", "lastWakeRequest"] {
             UserDefaults.standard.removeObject(forKey: key)
         }
-        // Simulant restarted while agent lid mode was on, so the agents get the usual time to show up again.
+        // SImulant restarted while agent lid mode was on, so the agents get the usual time to show up again.
         if flag == Self.agentsMark { lastWork = Date() }
         flagMade = installed && flag != nil
         wakeLinkEnds = Self.wakeLinkEnd()
         holding = flagMade || wakeLinkEnds != nil
-        // Simulant may have quit after the Mac stopped holding but before it slept, so the first tick checks the lid.
+        // SImulant may have quit after the Mac stopped holding but before it slept, so the first tick checks the lid.
         sleepsWhenFree = !holding
         wakesRemotely = installed && Self.wakeTopic != nil && FileManager.default.fileExists(atPath: Self.remoteFlag.path)
         sleepLeftOff = !holding && Self.sleepIsDisabled()
         if UserDefaults.standard.bool(forKey: "isAwake") {
             setAwake(true)
         }
-        // Lid mode or waking from the iPhone is on but the helper is missing or from an older Simulant, so it is installed again. That asks for the password.
+        // Lid mode or waking from the iPhone is on but the helper is missing or from an older SImulant, so it is installed again. That asks for the password.
         if !installed {
             if lidForAgents {
                 lidForAgents = false
@@ -185,7 +185,7 @@ final class Keeper {
         let flag = Self.lidFlagText()
         if flag == nil { flagMade = false }
         let wantsLid = lidForAgents && now.timeIntervalSince(lastWork) < Self.agentGrace
-        // At the battery limit the helper lets the Mac sleep. It never touches the person's files, so Simulant removes its lid mode file itself.
+        // At the battery limit the helper lets the Mac sleep. It never touches the person's files, so SImulant removes its lid mode file itself.
         let batteryLow = wantsLid && Self.batteryIsLow()
         if wantsLid, !batteryLow {
             if flag == Self.agentsMark {
@@ -263,7 +263,7 @@ final class Keeper {
         guard !isAsking else { return }
         isAsking = true
         Task {
-            _ = await Task.detached { Self.runAsAdmin("/usr/bin/pmset -a disablesleep 0", prompt: "Simulant needs your password to let the Mac sleep again.") }.value
+            _ = await Task.detached { Self.runAsAdmin("/usr/bin/pmset -a disablesleep 0", prompt: "SImulant needs your password to let the Mac sleep again.") }.value
             isAsking = false
             sleepLeftOff = Self.sleepIsDisabled()
         }
@@ -298,7 +298,7 @@ final class Keeper {
     nonisolated static let lidFlag = folder.appending(path: "lid-mode")
     nonisolated static let remoteFlag = folder.appending(path: "remote-wake")
     nonisolated private static let helperLabel = "local.simulant.lidguard"
-    nonisolated private static let helperFolder = "/Library/Application Support/Simulant"
+    nonisolated private static let helperFolder = "/Library/Application Support/SImulant"
     nonisolated private static let helperScriptPath = helperFolder + "/lid-guard.sh"
     nonisolated private static let helperPlistPath = "/Library/LaunchDaemons/\(helperLabel).plist"
     nonisolated private static let wakeRequestPath = helperFolder + "/wake-request"
@@ -362,14 +362,14 @@ final class Keeper {
     }
 
     // Runs as root from launchd, also after a restart.
-    // Lid mode: while the lid mode file exists (or a wake link was opened in the last 10 minutes), Simulant runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. Simulant may be gone for 30 seconds, so an update does not stop lid mode.
+    // Lid mode: while the lid mode file exists (or a wake link was opened in the last 10 minutes), SImulant runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. SImulant may be gone for 30 seconds, so an update does not stop lid mode.
     // Wake from iPhone: while the remote wake file exists, it keeps a wake scheduled 5 minutes ahead. After each wake it asks ntfy.sh for new messages on the topic and, if the link was opened, keeps the Mac awake and wakes it fully.
     // It never writes to the user's files, only checks whether they exist.
     // The topics come from a file only root can read and reach curl on its input, so no other user of the Mac sees them in ps. The last argument only marks which topics were installed.
     nonisolated private static let helperScript = """
     #!/bin/sh
     flag="$1"; uid="$2"; limit="$3"; remote="$4"
-    dir="/Library/Application Support/Simulant"; request="$dir/wake-request"; logfile="$dir/helper.log"
+    dir="/Library/Application Support/SImulant"; request="$dir/wake-request"; logfile="$dir/helper.log"
     held=0; gone=0; low=0; sched=""; fresh=0; quiet=0; last=$(/bin/date +%s)
     topic=""; alert=""
     { read -r topic; read -r alert; } 2>/dev/null < "$dir/topics"
@@ -449,7 +449,7 @@ final class Keeper {
         # Lid mode every second, so the lid can close soon after an agent starts. The battery and the sleep setting are checked every 5 seconds, and right away before sleep is turned off.
         want=0
         if [ -e "$flag" ] || requested; then
-            if /usr/bin/pgrep -u "$uid" -x Simulant >/dev/null; then gone=0; else gone=$((gone + 1)); fi
+            if /usr/bin/pgrep -u "$uid" -x SImulant >/dev/null; then gone=0; else gone=$((gone + 1)); fi
             [ "$gone" -lt 30 ] && want=1
             if [ "$held" = 0 ] || [ $((n % 5)) = 0 ]; then
                 low=0
@@ -486,7 +486,7 @@ final class Keeper {
         return (try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)) ?? Data()
     }
 
-    // Simulant cannot read the topics file, so the plist carries a hash of it: new topics make the plist differ, and the helper is installed again.
+    // SImulant cannot read the topics file, so the plist carries a hash of it: new topics make the plist differ, and the helper is installed again.
     nonisolated private static func topicsStamp() -> String {
         "topics-" + SHA256.hash(data: topicsFile()).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
@@ -524,10 +524,10 @@ final class Keeper {
             "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
             "/bin/launchctl bootstrap system \(shellQuote(helperPlistPath))",
         ].joined(separator: " && ")
-        return runAsAdmin(command, prompt: "Simulant needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart.") && helperIsInstalled()
+        return runAsAdmin(command, prompt: "SImulant needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart.") && helperIsInstalled()
     }
 
-    // Lid guards from earlier versions of Simulant used one file each.
+    // Lid guards from earlier versions of SImulant used one file each.
     nonisolated private static func removeOldGuardFiles() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
         for name in names where name.hasPrefix("lid-guard-") {

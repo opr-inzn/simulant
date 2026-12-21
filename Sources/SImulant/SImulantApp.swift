@@ -4,7 +4,7 @@ import SwiftUI
 
 @main
 @MainActor
-enum SimulantApp {
+enum SImulantApp {
     static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
@@ -84,7 +84,7 @@ struct Panel: View {
             if let version = updater.available {
                 Divider().padding(.vertical, 8)
                 HStack {
-                    Text("Simulant \(version) is available.")
+                    Text("SImulant \(version) is available.")
                     Spacer()
                     Button("Update") { updater.check() }
                         .controlSize(.small)
@@ -206,7 +206,7 @@ struct Panel: View {
             }
             if updater.isEnabled {
                 SwitchRow("Check for updates", isOn: Binding(get: { updater.checksAutomatically }, set: { updater.setChecksAutomatically($0) }))
-                    .help("Once a day Simulant asks GitHub for a newer version and shows it here. It installs only updates signed with Simulant's key.")
+                    .help("Once a day SImulant asks GitHub for a newer version and shows it here. It installs only updates signed with SImulant's key.")
             }
             SwitchRow("Open at login", isOn: Binding(get: { opensAtLogin }, set: { on in
                 do {
@@ -223,9 +223,9 @@ struct Panel: View {
                 if updater.isEnabled {
                     Button("Update…") { updater.check() }
                         .disabled(!updater.canCheck)
-                        .help("Simulant \(Updater.version). Checks for a newer version now.")
+                        .help("SImulant \(Updater.version). Checks for a newer version now.")
                 }
-                Button("Quit Simulant") { NSApp.terminate(nil) }
+                Button("Quit SImulant") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             }
             .controlSize(.regular)
@@ -243,7 +243,7 @@ struct Panel: View {
     }
 }
 
-// What keeps the Mac from sleeping right now. The header says what happens, the rows say why: Simulant's own reasons first, then other apps.
+// What keeps the Mac from sleeping right now. The header says what happens, the rows say why: SImulant's own reasons first, then other apps.
 struct SleepReasons: View {
     let keeper: Keeper
     let monitor: Monitor
@@ -338,9 +338,9 @@ struct SleepReasons: View {
             list.append(Reason(symbol: "iphone", text: "Woken from iPhone", detail: "\(minutes) min", help: "The wake link keeps the Mac awake for 10 minutes so an agent can start." + lidHelp, lid: true))
         }
         if keeper.sleepLeftOff {
-            list.append(Reason(symbol: "exclamationmark.triangle", text: "Left off when Simulant last quit", help: "Simulant quit while sleep was off and did not turn it back on.", lid: true))
+            list.append(Reason(symbol: "exclamationmark.triangle", text: "Left off when SImulant last quit", help: "SImulant quit while sleep was off and did not turn it back on.", lid: true))
         } else if !keeper.holding, Keeper.sleepIsDisabled() {
-            list.append(Reason(symbol: "exclamationmark.triangle", text: "Turned off outside Simulant", help: "Something ran pmset -a disablesleep 1. pmset -a disablesleep 0 turns sleep back on.", lid: true))
+            list.append(Reason(symbol: "exclamationmark.triangle", text: "Turned off outside SImulant", help: "Something ran pmset -a disablesleep 1. pmset -a disablesleep 0 turns sleep back on.", lid: true))
         }
         if keeper.isAwake {
             list.append(Reason(symbol: "cup.and.saucer", text: "Stay awake", help: "The Mac does not sleep when idle. Closing the lid still puts it to sleep."))
