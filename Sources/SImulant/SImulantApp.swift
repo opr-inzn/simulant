@@ -207,6 +207,14 @@ struct Panel: View {
             if updater.isEnabled {
                 SwitchRow("Check for updates", isOn: Binding(get: { updater.checksAutomatically }, set: { updater.setChecksAutomatically($0) }))
                     .help("Once a day SImulant asks GitHub for a newer version and shows it here. It installs only updates signed with SImulant's key.")
+                // Its own row, since next to Lock Mac and Quit it would not fit the panel.
+                HStack {
+                    Text("Version \(Updater.version)")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Check for Update") { updater.check() }
+                        .disabled(!updater.canCheck)
+                }
             }
             SwitchRow("Open at login", isOn: Binding(get: { opensAtLogin }, set: { on in
                 do {
@@ -220,11 +228,6 @@ struct Panel: View {
                     Label("Lock Mac", systemImage: "lock")
                 }
                 Spacer()
-                if updater.isEnabled {
-                    Button("Update") { updater.check() }
-                        .disabled(!updater.canCheck)
-                        .help("SImulant \(Updater.version). Checks for a newer version now.")
-                }
                 Button("Quit SImulant") { NSApp.terminate(nil) }
                     .keyboardShortcut("q")
             }
