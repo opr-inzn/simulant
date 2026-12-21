@@ -326,6 +326,8 @@ final class Keeper {
                       let owner = assertion["AssertPID"] as? Int else { continue }
                 let pid = assertion["AssertionOnBehalfOfPID"] as? Int ?? owner
                 guard owner != me, pid != me else { continue }
+                // macOS itself holds this while the display is on. It says nothing the person can act on.
+                if assertion["AssertName"] as? String == "Powerd - Prevent sleep while display is on" { continue }
                 if let name = appName(pid_t(pid)) ?? assertion["Process Name"] as? String, !name.isEmpty {
                     names.insert(name)
                 }

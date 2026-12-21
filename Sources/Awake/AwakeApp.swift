@@ -59,7 +59,6 @@ struct Panel: View {
                     }
 
                     Divider().padding(.vertical, 8)
-                    header("Sleep", nil)
                     SleepReasons(keeper: keeper, monitor: monitor, now: context.date)
                 }
             }
@@ -223,7 +222,7 @@ struct Panel: View {
     }
 }
 
-// What keeps the Mac from sleeping right now. Awake's own reasons come first, then other apps.
+// What keeps the Mac from sleeping right now. The header says what happens, the rows say why: Awake's own reasons first, then other apps.
 struct SleepReasons: View {
     let keeper: Keeper
     let monitor: Monitor
@@ -232,72 +231,103 @@ struct SleepReasons: View {
     private struct Reason {
         let symbol: String
         let text: String
+        var detail = ""
         var help = ""
+        // Sleep is off even with the lid closed. Otherwise only idle sleep is off.
+        var lid = false
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(reasons.enumerated()), id: \.offset) { _, reason in
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: reason.symbol)
-                        .frame(width: 14)
-                    Text(reason.text)
-                        .fixedSize(horizontal: false, vertical: true)
+        let reasons = reasons
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Sleep")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(state(reasons))
+                    .foregroundStyle(reasons.isEmpty ? .secondary : .primary)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.bottom, 8)
+
+            VStack(alignment: .leading, spacing: 7) {
+                ForEach(Array(reasons.enumerated()), id: \.offset) { _, reason in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: reason.symbol)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 16)
+                        Text(reason.text)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        if !reason.detail.isEmpty {
+                            Text(reason.detail)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .help(reason.help)
                 }
-                .help(reason.help)
+                if reasons.isEmpty {
+                    Text("Nothing keeps the Mac awake.")
+                        .foregroundStyle(.secondary)
+                }
+                if keeper.sleepLeftOff {
+                    Button("Let the Mac sleep again") { keeper.allowSleepAgain() }
+                        .disabled(keeper.isAsking)
+                        .controlSize(.small)
+                        .padding(.leading, 24)
+                }
             }
-            if keeper.sleepLeftOff {
-                Button("Let the Mac sleep again") { keeper.allowSleepAgain() }
-                    .disabled(keeper.isAsking)
-                    .controlSize(.small)
-                    .padding(.top, 2)
-            }
+            .font(.system(size: 12))
         }
-        .font(.system(size: 11))
-        .foregroundStyle(.secondary)
+    }
+
+    private func state(_ reasons: [Reason]) -> String {
+        if reasons.contains(where: \.lid) { return "Off, even with the lid closed" }
+        if !reasons.isEmpty { return "Off until the lid closes" }
+        return "On"
     }
 
     private var reasons: [Reason] {
         var list: [Reason] = []
-        // Sleep off: the Mac stays awake even with the lid closed.
+        let lidHelp = " The Mac does not sleep, even with the lid closed."
         if keeper.flagMade {
             let agents = monitor.keepingAwake
             let working = agents.filter { $0.state == .working }.count
             let waiting = agents.count - working
             if monitor.isPaused {
-                list.append(Reason(symbol: "thermometer.medium", text: "Off while agents are paused for heat", help: "They start again after 2 minutes of cool."))
+                list.append(Reason(symbol: "thermometer.medium", text: "Agents paused for heat", help: "They start again after 2 minutes of cool." + lidHelp, lid: true))
             } else if !agents.isEmpty {
-                let parts = [working > 0 ? "\(working) \(working == 1 ? "agent works" : "agents work")" : nil,
-                             waiting > 0 ? "\(waiting) \(waiting == 1 ? "waits" : "wait")" : nil].compactMap { $0 }
-                let text = working == 0 ? "Off while \(waiting) \(waiting == 1 ? "agent waits" : "agents wait")" : "Off while " + parts.joined(separator: " and ")
-                list.append(Reason(symbol: "sparkles", text: text, help: "Lid closed while agents work is on, so the Mac does not sleep, even with the lid closed. A quiet Claude Code session counts for up to 30 minutes, since a long build looks the same. A T3 Code thread waiting on a background command counts too."))
+                let text = switch (working, waiting) {
+                case (_, 0): "\(working) \(working == 1 ? "agent" : "agents") working"
+                case (0, _): "\(waiting) \(waiting == 1 ? "agent" : "agents") waiting"
+                default: "\(working) working, \(waiting) waiting"
+                }
+                list.append(Reason(symbol: "sparkles", text: text, help: "Lid closed while agents work is on." + lidHelp + " A quiet Claude Code session counts for up to 30 minutes, since a long build looks the same. A T3 Code thread waiting on a background command counts too.", lid: true))
             } else {
-                let left = Int(keeper.lastWork.addingTimeInterval(Keeper.agentGrace).timeIntervalSince(now).rounded(.up))
-                let text = left > 0 ? "Off for \(left / 60):" + String(format: "%02d", left % 60) + " more, the last agent finished" : "On again in a moment, the last agent finished"
-                list.append(Reason(symbol: "hourglass", text: text, help: "Agents pause between steps, so sleep stays off for 2 minutes after the last one stops."))
+                let left = max(Int(keeper.lastWork.addingTimeInterval(Keeper.agentGrace).timeIntervalSince(now).rounded(.up)), 0)
+                list.append(Reason(symbol: "hourglass", text: "Last agent finished", detail: "\(left / 60):" + String(format: "%02d", left % 60), help: "Agents pause between steps, so sleep stays off for 2 minutes after the last one stops." + lidHelp, lid: true))
             }
         }
         if let ends = keeper.wakeLinkEnds, ends > now {
             let minutes = Int(ends.timeIntervalSince(now) / 60) + 1
-            list.append(Reason(symbol: "iphone", text: "Off for \(minutes) more min, woken from iPhone", help: "The wake link keeps the Mac awake for 10 minutes so an agent can start."))
+            list.append(Reason(symbol: "iphone", text: "Woken from iPhone", detail: "\(minutes) min", help: "The wake link keeps the Mac awake for 10 minutes so an agent can start." + lidHelp, lid: true))
         }
         if keeper.sleepLeftOff {
-            list.append(Reason(symbol: "exclamationmark.triangle", text: "Off since the last time Awake ran", help: "Awake quit while sleep was off and did not turn it back on."))
+            list.append(Reason(symbol: "exclamationmark.triangle", text: "Left off when Awake last quit", help: "Awake quit while sleep was off and did not turn it back on.", lid: true))
         } else if !keeper.holding, Keeper.sleepIsDisabled() {
-            list.append(Reason(symbol: "exclamationmark.triangle", text: "Off, but not by Awake", help: "Something ran pmset -a disablesleep 1. pmset -a disablesleep 0 turns sleep back on."))
+            list.append(Reason(symbol: "exclamationmark.triangle", text: "Turned off outside Awake", help: "Something ran pmset -a disablesleep 1. pmset -a disablesleep 0 turns sleep back on.", lid: true))
         }
-        // Idle sleep off: closing the lid still puts the Mac to sleep.
         if keeper.isAwake {
-            list.append(Reason(symbol: "cup.and.saucer", text: "Stay awake is on", help: "The Mac does not sleep when idle. Closing the lid still puts it to sleep."))
+            list.append(Reason(symbol: "cup.and.saucer", text: "Stay awake", help: "The Mac does not sleep when idle. Closing the lid still puts it to sleep."))
         }
         let others = keeper.otherHolders
         if !others.isEmpty {
-            let names = ListFormatter.localizedString(byJoining: others)
-            let verb = others.count == 1 ? "keeps" : "keep"
-            list.append(Reason(symbol: "app.badge", text: list.isEmpty ? "\(names) \(verb) it awake" : "\(names) also \(verb) it awake", help: "These apps ask macOS to skip idle sleep. Closing the lid still puts the Mac to sleep."))
-        }
-        if list.isEmpty {
-            list.append(Reason(symbol: "moon.zzz", text: "On. Nothing keeps the Mac awake."))
+            let shown = others.count > 3 ? Array(others.prefix(2)) + ["\(others.count - 2) more"] : others
+            list.append(Reason(symbol: "macwindow.on.rectangle", text: ListFormatter.localizedString(byJoining: shown), help: ListFormatter.localizedString(byJoining: others) + " ask macOS to skip idle sleep. Closing the lid still puts the Mac to sleep."))
         }
         return list
     }
