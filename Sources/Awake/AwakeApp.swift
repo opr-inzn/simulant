@@ -39,7 +39,7 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 0) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 VStack(alignment: .leading, spacing: 0) {
-                    header("Active", monitor.active.count)
+                    header("Active")
                     if monitor.active.isEmpty {
                         Text("No agent is working.")
                             .foregroundStyle(.secondary)
@@ -104,8 +104,8 @@ struct Panel: View {
         }
     }
 
-    private func header(_ title: String, _ count: Int?) -> some View {
-        Text(count.map { "\(title) (\($0))" } ?? title)
+    private func header(_ title: String) -> some View {
+        Text(title)
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
             .padding(.bottom, 8)
