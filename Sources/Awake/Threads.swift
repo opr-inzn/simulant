@@ -193,7 +193,7 @@ enum ThreadScanner {
                 let files = (try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
                 for file in files where file.pathExtension == "jsonl" {
                     guard let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                          modified > cutoff else { continue }
+                          modified > cutoff, !isArchived(file) else { continue }
                     let cached = cache.get(file.path, modified)
                     let parsed = cached ?? claudeSession(file, modified: modified)
                     if cached == nil { cache.set(file.path, modified, parsed) }
@@ -204,6 +204,14 @@ enum ThreadScanner {
             }
         }
         return threads
+    }
+
+    // The Claude app archives a session by writing <session>/archived.json next to its transcript. An archived session is not running.
+    private static func isArchived(_ file: URL) -> Bool {
+        let marker = file.deletingPathExtension().appending(path: "archived.json")
+        guard let data = FileManager.default.contents(atPath: marker.path),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return object["archived"] as? Bool ?? true
     }
 
     private static func settle(_ thread: AgentThread, modified: Date) -> AgentThread {
@@ -242,6 +250,8 @@ enum ThreadScanner {
             case "ai-title", "summary": title = title ?? (object["aiTitle"] ?? object["summary"]) as? String
             case "last-prompt": lastPrompt = object["lastPrompt"] as? String
             case "user":
+                // A notice saved to the transcript only, such as a background command reported stopped when the app reopens a session, never reaches Claude and starts no turn.
+                if object["queueTranscriptOnly"] as? Bool == true { continue }
                 let content = (object["message"] as? [String: Any])?["content"]
                 let blocks = content as? [[String: Any]] ?? []
                 for block in blocks where block["type"] as? String == "tool_result" {
