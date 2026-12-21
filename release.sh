@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: ./release.sh <version>, for example ./release.sh 0.2
+# Usage: ./release.sh <version>, for example ./release.sh 0.1.1
 # Tags the pushed HEAD as v<version>, builds and signs SImulant with Developer ID, notarizes and staples it,
 # signs the zip with the update key and publishes it with appcast.xml as the latest GitHub release.
 # Every copy of SImulant reads that appcast and installs the zip only if the update key's signature matches.
@@ -17,7 +17,7 @@ bin=.build/artifacts/sparkle/Sparkle/bin
 fail() { echo "release.sh: $*" >&2; exit 1; }
 
 version=$1
-case "$version" in ""|.*|*.|*..*|*[!0-9.]*) fail "give a version like 0.2";; esac
+echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || fail "give a version like 0.1.1"
 tag=v$version
 
 [ -z "$(git status --porcelain)" ] || fail "commit or stash your changes first"

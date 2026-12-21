@@ -31,9 +31,9 @@ struct Panel: View {
     let updater: Updater
     var isShown = true
     @State private var opensAtLogin = SMAppService.mainApp.status == .enabled
-    // Sections fold again whenever the panel closes, so it always opens short.
-    @State private var showsDone = false
-    @State private var showsSettings = false
+    // Done and Settings open expanded, and open again whenever the panel closes. The wake link folds away.
+    @State private var showsDone = true
+    @State private var showsSettings = true
     @State private var showsWakeLink = false
 
     var body: some View {
@@ -99,8 +99,8 @@ struct Panel: View {
         .environment(\.panelIsShown, isShown)
         .onChange(of: isShown) { _, shown in
             guard !shown else { return }
-            showsDone = false
-            showsSettings = false
+            showsDone = true
+            showsSettings = true
             showsWakeLink = false
         }
         .onReceive(NotificationCenter.default.publisher(for: .simulantPanelWillOpen)) { _ in

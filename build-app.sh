@@ -17,7 +17,7 @@ public_key=pLRIsO0mLTRBrm03IY0UfLqFhQSlLHXNIBW2vE6Y2L0=
 
 # The version is the latest v* tag. The build number counts commits, so it grows with every commit and Sparkle can compare builds.
 version=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null | sed 's/^v//')
-version=${version:-0.1}
+version=${version:-0.1.0}
 build=$(git rev-list --count HEAD)
 
 identity=${SIMULANT_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -1)}

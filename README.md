@@ -70,7 +70,7 @@ This builds `build/SImulant.app`, copies it to `/Applications` and reopens SImul
 
 ## Release
 
-`./release.sh 0.2` tags the pushed commit as `v0.2`, builds, notarizes and staples the app, signs the zip with the update key and publishes it with `appcast.xml` as the latest GitHub release. The script lists what it needs at the top: a Developer ID certificate, the update key (`generate_keys --account simulant`) and a `notarytool` profile.
+`./release.sh 0.1.1` tags the pushed commit as `v0.1.1`, builds, notarizes and staples the app, signs the zip with the update key and publishes it with `appcast.xml` as the latest GitHub release. The script lists what it needs at the top: a Developer ID certificate, the update key (`generate_keys --account simulant`) and a `notarytool` profile.
 
 ## License
 
