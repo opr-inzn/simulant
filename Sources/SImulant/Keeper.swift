@@ -41,6 +41,9 @@ final class Keeper {
     // Other apps that ask macOS to skip idle sleep, for the panel.
     private(set) var otherHolders: [String] = []
     private var sleepsWhenFree = false
+    // Wakes Keeper when the agent grace or a wake link ends, so the panel's countdown changes at 0:00 instead of at the next tick.
+    @ObservationIgnored private var nextChange: Task<Void, Never>?
+    @ObservationIgnored private var agentsWereWorking = false
     // Agents pause between steps, so agent lid mode lasts this long after the last one stopped working.
     nonisolated static let agentGrace: TimeInterval = 120
     // The lid mode file holds this text while an agent works. Earlier versions of SImulant left it empty, and SImulant replaces such a file.
@@ -171,11 +174,13 @@ final class Keeper {
     // An agent that starts should turn lid mode on right away, not at the next tick, because the lid may close soon after.
     private func watchAgents() {
         withObservationTracking {
-            _ = agentsWork()
+            agentsWereWorking = agentsWork()
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                if self.lidForAgents, !self.flagMade, self.agentsWork() { self.updateLid() }
+                // The agents worked until this change, so the 2 minutes of grace start now, not at the last tick.
+                if self.agentsWereWorking { self.lastWork = Date() }
+                if self.lidForAgents { self.updateLid() }
                 self.watchAgents()
             }
         }
@@ -223,6 +228,21 @@ final class Keeper {
         if sleepsWhenFree, !disabled {
             sleepsWhenFree = false
             if Self.closedLidSleeps() { Task.detached { run("/usr/bin/pmset", ["sleepnow"]) } }
+        }
+        scheduleNextChange(now: now)
+    }
+
+    private func scheduleNextChange(now: Date) {
+        nextChange?.cancel()
+        nextChange = nil
+        var ends: [Date] = []
+        if flagMade, !agentsWork() { ends.append(lastWork.addingTimeInterval(Self.agentGrace)) }
+        if let wakeLinkEnds { ends.append(wakeLinkEnds) }
+        guard let end = ends.min(), end > now else { return }
+        nextChange = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(end.timeIntervalSince(Date()) + 0.05), tolerance: .milliseconds(50))
+            guard !Task.isCancelled, let self else { return }
+            self.refresh()
         }
     }
 
