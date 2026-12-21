@@ -129,10 +129,8 @@ final class StatusController: NSObject {
         keeper.refresh()
         panelState.isShown = true
         host.view.layoutSubtreeIfNeeded()
-        let measured = host.sizeThatFits(in: CGSize(width: Self.width, height: .greatestFiniteMagnitude))
-        let size = measured.height > 0 ? measured : host.preferredContentSize
-        place(size)
-        host.view.layoutSubtreeIfNeeded()
+        let size = host.preferredContentSize
+        place(size.height > 0 ? size : NSSize(width: Self.width, height: 600))
         panel.makeKeyAndOrderFront(nil)
         button.highlight(true)
 
