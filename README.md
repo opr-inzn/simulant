@@ -2,7 +2,7 @@
 
 SImulant is a macOS menu bar app for Claude Code, Codex, and T3 Code. It shows which agent threads are running or waiting and keeps your Mac awake for them, even with the lid closed.
 
-Requires macOS 14 or later on Apple silicon.
+Requires macOS 26 or later on Apple silicon.
 
 ## What it does
 

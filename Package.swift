@@ -1,9 +1,9 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
     name: "SImulant",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v26)],
     dependencies: [
         // Pinned, since the updater decides what code runs on every Mac that has SImulant.
         .package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1"),

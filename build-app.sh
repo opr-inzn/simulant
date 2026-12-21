@@ -31,7 +31,7 @@ cp .build/release/SImulant "$app/Contents/MacOS/SImulant"
 ditto .build/release/Sparkle.framework "$app/Contents/Frameworks/Sparkle.framework"
 # Compile the Liquid Glass icon (Assets.car) plus an AppIcon.icns fallback. actool needs absolute paths.
 xcrun actool "$PWD/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" \
-    --platform macosx --minimum-deployment-target 14.0 --app-icon AppIcon \
+    --platform macosx --minimum-deployment-target 26.0 --app-icon AppIcon \
     --output-partial-info-plist "$PWD/$app/icon.plist" >/dev/null
 rm "$app/icon.plist"
 cat > "$app/Contents/Info.plist" <<EOF
@@ -47,7 +47,7 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>$version</string>
     <key>CFBundleVersion</key><string>$build</string>
-    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
     <key>SUFeedURL</key><string>$feed</string>
     <key>SUPublicEDKey</key><string>$public_key</string>
