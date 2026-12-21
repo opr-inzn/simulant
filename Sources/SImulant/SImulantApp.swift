@@ -40,7 +40,11 @@ struct Panel: View {
         VStack(alignment: .leading, spacing: 0) {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 VStack(alignment: .leading, spacing: 0) {
-                    header("Active")
+                    HStack(alignment: .firstTextBaseline) {
+                        header("Active")
+                        Spacer()
+                        updateLink
+                    }
                     if monitor.active.isEmpty {
                         Text("No agent is working.")
                             .foregroundStyle(.secondary)
@@ -81,17 +85,6 @@ struct Panel: View {
                 }
             }
 
-            if let version = updater.available {
-                Divider().padding(.vertical, 8)
-                HStack {
-                    Text("SImulant \(version) is available.")
-                    Spacer()
-                    Button("Update") { updater.check() }
-                        .controlSize(.small)
-                }
-                .font(.system(size: 12))
-            }
-
             Divider().padding(.vertical, 8)
             foldingHeader("Settings", isOpen: $showsSettings)
             if showsSettings {
@@ -114,6 +107,27 @@ struct Panel: View {
             opensAtLogin = SMAppService.mainApp.status == .enabled
             keeper.refresh()
         }
+    }
+
+    // Top right, as quiet as the headers: Check for Update, or Update in the accent color once a new version is downloaded or found.
+    private var updateLink: some View {
+        Group {
+            if updater.isEnabled {
+                if let version = updater.ready ?? updater.available {
+                    Button("Update") { updater.update() }
+                        .foregroundStyle(Color.accentColor)
+                        .help(updater.ready != nil ? "SImulant \(version) is downloaded. Installs it and opens SImulant again." : "SImulant \(version) is available.")
+                } else {
+                    Button("Check for Update") { updater.update() }
+                        .foregroundStyle(.secondary)
+                        .disabled(!updater.canCheck)
+                        .help("SImulant \(Updater.version). Asks GitHub for a newer version now.")
+                }
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .buttonStyle(NoPressButtonStyle())
+        .contentShape(Rectangle())
     }
 
     private func header(_ title: String) -> some View {
@@ -206,15 +220,7 @@ struct Panel: View {
             }
             if updater.isEnabled {
                 SwitchRow("Check for updates", isOn: Binding(get: { updater.checksAutomatically }, set: { updater.setChecksAutomatically($0) }))
-                    .help("Once a day SImulant asks GitHub for a newer version and shows it here. It installs only updates signed with SImulant's key.")
-                // Its own row, since next to Lock Mac and Quit it would not fit the panel.
-                HStack {
-                    Text("Version \(Updater.version)")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Check for Update") { updater.check() }
-                        .disabled(!updater.canCheck)
-                }
+                    .help("Every 6 hours SImulant asks GitHub for a newer version and downloads it, and Update appears at the top. It installs only updates signed with SImulant's key.")
             }
             SwitchRow("Open at login", isOn: Binding(get: { opensAtLogin }, set: { on in
                 do {

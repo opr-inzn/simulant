@@ -52,6 +52,8 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>SUFeedURL</key><string>$feed</string>
     <key>SUPublicEDKey</key><string>$public_key</string>
     <key>SUEnableAutomaticChecks</key><true/>
+    <key>SUAutomaticallyUpdate</key><true/>
+    <key>SUScheduledCheckInterval</key><integer>21600</integer>
 </dict>
 </plist>
 EOF

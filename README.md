@@ -19,7 +19,7 @@ Requires macOS 14 or later on Apple silicon.
 
 Download `SImulant-<version>.zip` from the [latest release](https://github.com/opr-inzn/simulant/releases/latest), unzip it and move `SImulant.app` to Applications. Releases are signed with a Developer ID and notarized by Apple.
 
-SImulant updates itself through [Sparkle](https://sparkle-project.org). Once a day it checks the latest GitHub release and shows a new version in the panel; Settings has the switch, the version and a Check for Update button. It installs an update only when the file carries a valid signature from SImulant's update key.
+SImulant updates itself through [Sparkle](https://sparkle-project.org). Every 6 hours it checks the latest GitHub release and downloads a new version in the background; Update then appears in the top right corner of the panel and installs it. Check for Update in the same corner checks right away, and Settings has the switch. It installs an update only when the file carries a valid signature from SImulant's update key.
 
 ## The root helper
 
