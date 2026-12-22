@@ -50,7 +50,7 @@ final class Monitor {
         Task { [weak self] in
             while true {
                 await self?.tick()
-                try? await Task.sleep(for: .seconds(5))
+                try? await Task.sleep(for: .seconds(5), tolerance: .seconds(1))
             }
         }
     }

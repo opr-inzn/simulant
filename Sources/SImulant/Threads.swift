@@ -77,6 +77,7 @@ enum ThreadScanner {
     private static let cache = ParseCache<AgentThread?>()
     private static let stepCache = ParseCache<Int?>()
     private static let museProgress = ParseCache<MuseProgress>()
+    private static let transcripts = TranscriptIndex()
     private static let providerCache = ParseCache<[String: String]>()
     private static let t3RowsCache = StampCache<(threads: [[String?]], subagents: [[String?]])>()
     private static let t3VibeIdsCache = StampCache<String>()
@@ -91,12 +92,16 @@ enum ThreadScanner {
         // A thread's state is its last run that started, as T3 Code shows it. A follow-up still queued behind the running turn,
         // or one cancelled before it began, such as a message steered into that turn, leaves the running turn in charge.
         // A thread with no started run, such as a new one still queued, falls back to its newest run.
+        // Ending a run also updates its thread, so only threads updated since the cutoff or with an active run are looked at, not the thousands of older ones.
         let sql = """
         WITH latest AS (
           SELECT thread_id, COALESCE(MAX(CASE WHEN status <> 'queued'
             AND NOT (status = 'cancelled' AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.startedAt') IS NULL))
             THEN ordinal END), MAX(ordinal)) AS ordinal
-          FROM orchestration_v2_projection_runs GROUP BY thread_id
+          FROM orchestration_v2_projection_runs
+          WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE updated_at > ?1
+            UNION SELECT thread_id FROM orchestration_v2_projection_runs WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))
+          GROUP BY thread_id
         )
         SELECT r.thread_id, t.title, r.status, r.requested_at, r.completed_at, r.ordinal,
           EXISTS(SELECT 1 FROM orchestration_v2_projection_runtime_requests q
@@ -283,32 +288,29 @@ enum ThreadScanner {
         for config in configs {
             let projects = home.appending(path: config).appending(path: "projects")
             let running = runningClaudeSessions(home.appending(path: config).appending(path: "sessions"))
-            for project in (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? [] {
-                let files = (try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-                for file in files where file.pathExtension == "jsonl" {
-                    guard let modified = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-                          modified > cutoff, !isArchived(file) else { continue }
-                    let cached = cache.get(file.path, modified)
-                    let parsed = cached ?? claudeSession(file, modified: modified)
-                    if cached == nil { cache.set(file.path, modified, parsed) }
-                    guard let parsed else { continue }
-                    var thread = parsed
-                    if thread.state.isActive { thread = settle(thread, modified: modified) }
-                    let isOpen = running?.contains(file.deletingPathExtension().lastPathComponent) ?? true
-                    let subagents = isOpen ? claudeSubagents(of: thread, file) : []
-                    // A session whose subagents still run is not over: they work inside its turn, which writes nothing meanwhile, or in the background, and wake it when they finish.
-                    if !subagents.isEmpty, !thread.state.isActive {
-                        thread = parsed.with(state: parsed.pending == .tool ? .working : .waiting, since: parsed.workStarted ?? parsed.since)
-                        thread.pending = .tool
-                        if thread.state == .waiting { thread.waitingSince = modified }
-                    }
-                    threads += subagents
-                    // A session that was quit in the middle of a turn leaves a transcript that looks like it is still going.
-                    if thread.state.isActive, !isOpen, Date().timeIntervalSince(modified) >= 30 {
-                        thread = thread.with(state: .stopped, since: modified)
-                    }
-                    threads.append(thread)
+            for (path, modified) in transcripts.recent(in: projects.path, open: running, after: cutoff) {
+                let file = URL(fileURLWithPath: path)
+                if isArchived(file) { continue }
+                let cached = cache.get(file.path, modified)
+                let parsed = cached ?? claudeSession(file, modified: modified)
+                if cached == nil { cache.set(file.path, modified, parsed) }
+                guard let parsed else { continue }
+                var thread = parsed
+                if thread.state.isActive { thread = settle(thread, modified: modified) }
+                let isOpen = running?.contains(file.deletingPathExtension().lastPathComponent) ?? true
+                let subagents = isOpen ? claudeSubagents(of: thread, file) : []
+                // A session whose subagents still run is not over: they work inside its turn, which writes nothing meanwhile, or in the background, and wake it when they finish.
+                if !subagents.isEmpty, !thread.state.isActive {
+                    thread = parsed.with(state: parsed.pending == .tool ? .working : .waiting, since: parsed.workStarted ?? parsed.since)
+                    thread.pending = .tool
+                    if thread.state == .waiting { thread.waitingSince = modified }
                 }
+                threads += subagents
+                // A session that was quit in the middle of a turn leaves a transcript that looks like it is still going.
+                if thread.state.isActive, !isOpen, Date().timeIntervalSince(modified) >= 30 {
+                    thread = thread.with(state: .stopped, since: modified)
+                }
+                threads.append(thread)
             }
         }
         return threads
@@ -817,6 +819,76 @@ struct MuseProgress: Sendable {
             if state?.isActive == true { state = .stopped; since = time }
         default: break
         }
+    }
+}
+
+// Finds the Claude Code transcripts that changed lately. Claude Code keeps thousands of them, and looking at each one on every scan used more energy than the rest of SImulant.
+// A folder's date changes when a transcript is added, so its names are read again only then. An older transcript that is written to again belongs to an open session,
+// which is looked at every time, and once a minute all of them are, for a session that Claude Code does not list as open.
+final class TranscriptIndex: @unchecked Sendable {
+    private struct Folder {
+        var changed: Date
+        var names: Set<String>
+        var recent: Set<String> = []
+    }
+
+    static let fullCheck: TimeInterval = 60
+    private let lock = NSLock()
+    private var roots: [String: (checked: Date, folders: [String: Folder])] = [:]
+
+    func recent(in root: String, open: Set<String>?, after cutoff: Date) -> [(path: String, modified: Date)] {
+        lock.withLock {
+            let now = Date()
+            let known = roots[root]
+            let age = known.map { now.timeIntervalSince($0.checked) } ?? .infinity
+            let checksAll = open == nil || age < 0 || age >= Self.fullCheck
+            let openNames = Set((open ?? []).map { $0 + ".jsonl" })
+            var found: [(path: String, modified: Date)] = []
+            var folders: [String: Folder] = [:]
+            for name in Self.names(in: root) ?? [] {
+                let path = root + "/" + name
+                // Read before the names, so a transcript added meanwhile makes the next scan read them again.
+                guard let changed = Self.modified(path) else { continue }
+                var folder: Folder
+                let isSame: Bool
+                if let old = known?.folders[name], old.changed == changed {
+                    (folder, isSame) = (old, true)
+                } else {
+                    guard let names = Self.names(in: path) else { continue }
+                    (folder, isSame) = (Folder(changed: changed, names: Set(names.filter { $0.hasSuffix(".jsonl") })), false)
+                }
+                let checked = checksAll || !isSame ? folder.names : folder.recent.union(openNames.intersection(folder.names))
+                folder.recent = []
+                for file in checked {
+                    guard let modified = Self.modified(path + "/" + file), modified > cutoff else { continue }
+                    folder.recent.insert(file)
+                    found.append((path + "/" + file, modified))
+                }
+                folders[name] = folder
+            }
+            roots[root] = (checksAll ? now : known?.checked ?? now, folders)
+            return found
+        }
+    }
+
+    private static func names(in folder: String) -> [String]? {
+        guard let directory = opendir(folder) else { return nil }
+        defer { closedir(directory) }
+        var names: [String] = []
+        while let entry = readdir(directory) {
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: UInt8.self, capacity: length) { String(decoding: UnsafeBufferPointer(start: $0, count: length), as: UTF8.self) }
+            }
+            if name != ".", name != ".." { names.append(name) }
+        }
+        return names
+    }
+
+    private static func modified(_ path: String) -> Date? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
     }
 }
 

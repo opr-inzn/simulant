@@ -123,7 +123,7 @@ final class Keeper {
 
         Task { [weak self] in
             while true {
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(10), tolerance: .seconds(2))
                 guard let self else { return }
                 self.tick()
             }

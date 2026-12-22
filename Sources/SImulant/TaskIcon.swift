@@ -19,75 +19,127 @@ struct TaskIcon: View {
     private static let margin: CGFloat = 5
 
     var body: some View {
-        Group {
-            if motion == .none {
-                canvas(time: nil)
-            } else {
-                TimelineView(.animation(minimumInterval: 1 / 30, paused: !panelIsShown)) { context in
-                    canvas(time: context.date.timeIntervalSinceReferenceDate)
-                }
+        let shape = IconShape.cached(seed: seed, size: Self.size + 2 * Self.margin, radius: Self.size / 2)
+        // The icon is drawn once, and the light moves on top of it.
+        ZStack {
+            Canvas { context, _ in shape.draw(in: context, color: color) }
+            if motion != .none, panelIsShown {
+                LightView(shape: shape, color: color, leg: motion == .spark ? 2.4 : 4.8)
             }
         }
         .frame(width: Self.size + 2 * Self.margin, height: Self.size + 2 * Self.margin)
         .padding(-Self.margin)
     }
+}
 
-    private func canvas(time: Double?) -> some View {
-        let shape = IconShape.cached(seed: seed, size: Self.size + 2 * Self.margin, radius: Self.size / 2)
-        return Canvas { context, _ in
-            shape.draw(in: context, color: color)
-            if let time {
-                switch motion {
-                case .spark: drawLight(in: context, shape: shape, time: time, leg: 2.4)
-                case .wait: drawLight(in: context, shape: shape, time: time, leg: 4.8)
-                case .none: break
-                }
-            }
-        }
+// One light tours the icon: from an end ring in along its arm, around the hub to the next arm, out to that ring, where it rests a moment, and on. A waiting agent's light takes the same route at half speed.
+// Core Animation plays it by itself. Drawn by SwiftUI, every frame laid out the whole panel again, which took a third of a processor core.
+private struct LightView: NSViewRepresentable {
+    let shape: IconShape
+    let color: Color
+    // The seconds the light takes from one ring to the next.
+    let leg: Double
+
+    func makeNSView(context: Context) -> LightNSView { LightNSView() }
+
+    func updateNSView(_ view: LightNSView, context: Context) {
+        view.show(shape, color: NSColor(color).cgColor, leg: leg)
+    }
+}
+
+private final class LightNSView: NSView {
+    private var shown: (seed: String, color: CGColor, leg: Double)?
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        // The view hosts its own layer, which counts from the top left like the icon's canvas.
+        let root = CALayer()
+        root.isGeometryFlipped = true
+        layer = root
+        wantsLayer = true
     }
 
-    // One light tours the icon: from an end ring in along its arm, around the hub to the next arm, out to that ring, where it rests a moment, and on. A waiting agent's light takes the same route at half speed.
-    private func drawLight(in context: GraphicsContext, shape: IconShape, time: Double, leg: Double) {
+    required init?(coder: NSCoder) { nil }
+
+    // Clicks are for the row.
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    // The panel updates every second, and the light only starts again when its icon, color or speed changed.
+    func show(_ shape: IconShape, color: CGColor, leg: Double) {
+        if let shown, shown.seed == shape.seed, shown.color == color, shown.leg == leg { return }
+        shown = (shape.seed, color, leg)
+        guard let layer, !shape.spokes.isEmpty else { return }
+        layer.sublayers = nil
+
+        let steps = 72
         let count = shape.spokes.count
-        guard count > 0 else { return }
-        let offset = shape.phaseFraction * leg * Double(count)
-        let position = (time + offset) / leg
-        let legIndex = Int(position.rounded(.down))
-        let from = (legIndex % count + count) % count
-        let to = (from + 1) % count
-        let route = shape.routes[from]
-
-        // The first fifth of each leg rests on the ring, the rest moves, slow at both ends.
-        let rest = 0.2
-        let local = position - Double(legIndex)
-        let moving = max(0, (local - rest) / (1 - rest))
-        let eased = moving * moving * (3 - 2 * moving)
-        let distance = eased * route.length
-        let light = route.point(at: distance)
-
-        var trail = Path()
-        trail.move(to: route.point(at: max(0, distance - 4)))
-        for step in 1...8 {
-            trail.addLine(to: route.point(at: max(0, distance - 4 + 4 * Double(step) / 8)))
+        let duration = leg * Double(count)
+        // Where the light is at each step of the whole tour, as the leg it is on and how far along it.
+        let places: [(leg: Int, distance: Double)] = (0...steps * count).map { step in
+            let index = min(step / steps, count - 1)
+            // The first fifth of each leg rests on the ring, the rest moves, slow at both ends.
+            let rest = 0.2
+            let moving = max(0, (Double(step - index * steps) / Double(steps) - rest) / (1 - rest))
+            return (index, moving * moving * (3 - 2 * moving) * shape.routes[index].length)
         }
-        context.stroke(trail, with: .linearGradient(Gradient(colors: [.white.opacity(0), .white.opacity(0.45)]), startPoint: route.point(at: max(0, distance - 4)), endPoint: light), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+        // The clock sets where the tour is, so a light that starts again goes on where it would be.
+        let start = (Date().timeIntervalSinceReferenceDate + shape.phaseFraction * duration).truncatingRemainder(dividingBy: duration)
+        func animate(_ target: CALayer, _ key: String, _ values: [Any]) {
+            let animation = CAKeyframeAnimation(keyPath: key)
+            animation.values = values
+            animation.duration = duration
+            animation.timeOffset = start
+            animation.repeatCount = .infinity
+            animation.isRemovedOnCompletion = false
+            animation.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+            target.add(animation, forKey: key)
+        }
+        func dot(_ diameter: CGFloat, _ color: CGColor) -> CALayer {
+            let dot = CALayer()
+            dot.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+            dot.cornerRadius = diameter / 2
+            dot.backgroundColor = color
+            return dot
+        }
+        func follow(_ target: CALayer, behind: Double) {
+            animate(target, "position", places.map { NSValue(point: shape.routes[$0.leg].point(at: max(0, $0.distance - behind))) })
+            layer.addSublayer(target)
+        }
+
+        // The trail is 4 points long and fades out: dots half a point apart, each covered by about two others.
+        for step in 0..<8 {
+            let behind = 4 - Double(step) / 2
+            let opacity = 0.45 * (1 - behind / 4)
+            guard opacity > 0 else { continue }
+            follow(dot(1.3, CGColor(gray: 1, alpha: 1 - pow(1 - opacity, 1 / 2.6))), behind: behind)
+        }
 
         // The rings the light leaves and reaches fill as it sits in them.
-        for index in [from, to] {
-            let end = shape.spokes[index].end
-            let near = max(0, 1 - hypot(light.x - end.x, light.y - end.y) / 3.5)
-            guard near > 0 else { continue }
-            let ring = CGRect(x: end.x - 2.5, y: end.y - 2.5, width: 5, height: 5)
-            context.fill(shape.squareEnds ? Path(ring) : Path(ellipseIn: ring), with: .color(color.opacity(0.8 * near)))
+        for (index, spoke) in shape.spokes.enumerated() {
+            let ring = dot(5, color)
+            if shape.squareEnds { ring.cornerRadius = 0 }
+            ring.position = spoke.end
+            ring.opacity = 0
+            animate(ring, "opacity", places.map { place in
+                guard index == place.leg || index == (place.leg + 1) % count else { return 0.0 }
+                let light = shape.routes[place.leg].point(at: place.distance)
+                return 0.8 * max(0, 1 - hypot(light.x - spoke.end.x, light.y - spoke.end.y) / 3.5)
+            })
+            layer.addSublayer(ring)
         }
 
-        context.drawLayer { layer in
-            layer.addFilter(.blur(radius: 2.5))
-            let glow = CGRect(x: light.x - 3.5, y: light.y - 3.5, width: 7, height: 7)
-            layer.fill(Path(ellipseIn: glow), with: .color(color))
-        }
-        let core = CGRect(x: light.x - 1.2, y: light.y - 1.2, width: 2.4, height: 2.4)
-        context.fill(Path(ellipseIn: core), with: .color(.white))
+        // The glow of a circle 7 points wide, blurred by 2.5 points.
+        let glow = CAGradientLayer()
+        let radius = 9.0
+        glow.type = .radial
+        glow.bounds = CGRect(x: 0, y: 0, width: 2 * radius, height: 2 * radius)
+        glow.startPoint = CGPoint(x: 0.5, y: 0.5)
+        glow.endPoint = CGPoint(x: 1, y: 1)
+        let stops = (0...8).map { Double($0) / 8 }
+        glow.locations = stops.map { NSNumber(value: $0) }
+        glow.colors = stops.map { color.copy(alpha: $0 == 1 ? 0 : 0.66 * exp(-pow($0 * radius, 2) / 18))! }
+        follow(glow, behind: 0)
+        follow(dot(2.4, CGColor(gray: 1, alpha: 1)), behind: 0)
     }
 }
 
@@ -134,6 +186,7 @@ private struct IconShape {
     static let ringHalf: CGFloat = 1.9
     static let hubHalf: CGFloat = 2.3
 
+    let seed: String
     let spokes: [Spoke]
     let routes: [Route]
     let phaseFraction: Double
@@ -151,6 +204,7 @@ private struct IconShape {
     }
 
     init(seed: String, center: CGPoint, radius: CGFloat) {
+        self.seed = seed
         var random = SeededRandom(seed: seed)
         let count = [3, 4, 4, 6][random.next(4)]
         let turn = Double(random.next(4)) * .pi / 4 + .pi / 4
