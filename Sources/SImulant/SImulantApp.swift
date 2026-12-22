@@ -583,6 +583,7 @@ struct ActiveRow: View {
                     Text(elapsed(Int(now.timeIntervalSince(thread.waitingSince ?? thread.since))))
                         .font(.system(size: 12))
                         .monospacedDigit()
+                        .fixedSize()
                         .foregroundStyle(.secondary)
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -627,6 +628,7 @@ struct DoneRow: View {
                     Text(ago(Int(now.timeIntervalSince(thread.since))))
                         .font(.system(size: 12))
                         .monospacedDigit()
+                        .fixedSize()
                         .foregroundStyle(.secondary)
                 }
                 Text([thread.state == .stopped ? "Stopped" : "", thread.projectName, thread.providerName].filter { !$0.isEmpty }.joined(separator: " · "))
