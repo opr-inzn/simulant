@@ -400,28 +400,44 @@ final class Keeper {
     // Lid mode: while the lid mode file exists (or a wake link was opened in the last 10 minutes), SImulant runs and the battery is above the limit, it turns sleep off. Otherwise it turns sleep back on if it was the one that turned it off. SImulant may be gone for 30 seconds, so an update does not stop lid mode.
     // Wake from iPhone: while the remote wake file exists, it keeps a wake scheduled 5 minutes ahead. After each wake it asks ntfy.sh for new messages on the topic and, if the link was opened, keeps the Mac awake and wakes it fully.
     // It never writes to the user's files, only checks whether they exist.
+    // It looks at the files every second for as long as the Mac is on, so a round that finds nothing new starts no program at all: the shell reads the files itself,
+    // takes the time from SECONDS, which counts on while the Mac sleeps, and waits in read on a pipe that never gets anything. It is written for bash, whose read has a time limit.
     // The topics come from a file only root can read and reach curl on its input, so no other user of the Mac sees them in ps. The last argument only marks which topics were installed.
     nonisolated private static let helperScript = """
-    #!/bin/sh
+    #!/bin/bash
     flag="$1"; uid="$2"; limit="$3"; remote="$4"
     dir="/Library/Application Support/SImulant"; request="$dir/wake-request"; logfile="$dir/helper.log"
-    held=0; gone=0; low=0; sched=""; fresh=0; quiet=0; last=$(/bin/date +%s)
+    held=0; gone=0; low=0; sched=""; fresh=0; quiet=0; app=""
+    start=$(/bin/date +%s); SECONDS=0; now=$start; last=$start
+    /bin/rm -f "$dir/tick"; /usr/bin/mkfifo -m 600 "$dir/tick" && exec 3<>"$dir/tick"; /bin/rm -f "$dir/tick"
+    # Without the pipe read would return at once, so sleep waits instead.
+    if { : >&3; } 2>/dev/null; then pause() { read -r -t 1 -u 3; }; else pause() { /bin/sleep 1 & wait $!; }; fi
     topic=""; alert=""
     { read -r topic; read -r alert; } 2>/dev/null < "$dir/topics"
     case "$topic" in *[!A-Za-z0-9_-]*) topic="";; esac
     case "$alert" in *[!A-Za-z0-9_-]*) alert="";; esac
-    disabled() { /usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1'; }
+    disabled() { [[ "$(/usr/bin/pmset -g)" =~ SleepDisabled[[:space:]]+1 ]]; }
+    # The battery is at the limit or below and nothing charges the Mac.
+    lowbattery() {
+        batt=$(/usr/bin/pmset -g batt)
+        [[ "$batt" == *"Battery Power"* && "$batt" =~ ([0-9]+)% ]] && pct=${BASH_REMATCH[1]} && [ "$pct" -le "$limit" ]
+    }
+    # SImulant runs. Its process is looked up when it is gone, and once a minute in case another one got its number.
+    running() {
+        [ -n "$app" ] && [ $((n % 60)) != 0 ] && kill -0 "$app" 2>/dev/null && return 0
+        app=$(/usr/bin/pgrep -o -u "$uid" -x SImulant)
+        [ -n "$app" ]
+    }
     log() {
         [ "$(/usr/bin/stat -f %z "$logfile" 2>/dev/null || echo 0)" -gt 200000 ] && /bin/mv -f "$logfile" "$logfile.old"
         echo "$(/bin/date '+%F %T') $*" >> "$logfile"
     }
     stamp() { /bin/date -r "$1" '+%m/%d/%y %H:%M:%S'; }
     unschedule() {
-        [ -n "$sched" ] && [ "$sched" -gt "$(/bin/date +%s)" ] && /usr/bin/pmset schedule cancel wake "$(stamp "$sched")" >/dev/null 2>&1
+        [ -n "$sched" ] && [ "$sched" -gt "$now" ] && /usr/bin/pmset schedule cancel wake "$(stamp "$sched")" >/dev/null 2>&1
         sched=""
     }
     schedule() {
-        now=$(/bin/date +%s)
         if [ -z "$sched" ] || [ $((sched - now)) -lt 120 ]; then
             unschedule
             sched=$((now + 300))
@@ -429,8 +445,9 @@ final class Keeper {
         fi
     }
     poll() {
-        since=$(/usr/bin/awk 'NR == 1 {print $2}' "$request" 2>/dev/null)
-        case "$since" in ""|*[!A-Za-z0-9]*) since=$(( $(/bin/date +%s) - 600 ));; esac
+        since=""
+        [ -e "$request" ] && read -r _ since _ < "$request"
+        case "$since" in ""|*[!A-Za-z0-9]*) since=$((now - 600));; esac
         out=$(printf 'url = "https://ntfy.sh/%s/json?poll=1&since=%s"\\n' "$topic" "$since" | /usr/bin/curl -fsS --max-time 8 -K - 2>/dev/null) || return 1
         id=$(printf '%s\\n' "$out" | /usr/bin/grep '"event":"message"' | /usr/bin/tail -1 | /usr/bin/grep -Eo '"id":"[A-Za-z0-9]+"' | /usr/bin/head -1 | /usr/bin/cut -d'"' -f4)
         [ -n "$id" ] || return 0
@@ -444,34 +461,31 @@ final class Keeper {
     alert() {
         [ -n "$alert" ] || return 0
         msg="It stays awake for 10 minutes so an agent can start."
-        batt=$(/usr/bin/pmset -g batt)
-        case "$batt" in *"Battery Power"*)
-            pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
-            [ -n "$pct" ] && [ "$pct" -le "$limit" ] && msg="The battery is at $pct%, so it does not stay awake.";;
-        esac
+        lowbattery && msg="The battery is at $pct%, so it does not stay awake."
         printf 'url = "https://ntfy.sh/%s"\\n' "$alert" | /usr/bin/curl -fsS --max-time 15 -H "Title: Mac is awake" -H "Tags: computer" -d "$msg" -K - >/dev/null 2>&1 || log "wake alert not sent" &
     }
     requested() {
-        t=$(/usr/bin/awk 'NR == 1 {print $1}' "$request" 2>/dev/null)
+        t=""
+        [ -e "$request" ] && read -r t _ < "$request"
         case "$t" in ""|*[!0-9]*) return 1;; esac
-        [ $(( $(/bin/date +%s) - t )) -lt 600 ]
+        [ $((now - t)) -lt 600 ]
     }
     disabled && held=1
     trap 'unschedule; [ "$held" = 1 ] && /usr/bin/pmset -a disablesleep 0; exit 0' INT TERM HUP
     n=0
     while :; do
-        now=$(/bin/date +%s)
+        now=$((start + SECONDS))
         if [ $((now - last)) -gt 30 ] && [ -n "$topic" ] && [ -e "$remote" ]; then
             log "woke after $((now - last))s asleep"
             fresh=6
             /usr/bin/caffeinate -i -t 30 >/dev/null 2>&1 &
         fi
         last=$now
-        # Wake from iPhone every 5 seconds, and every second just after a wake, when the Mac may soon sleep again.
+        # Wake from iPhone asks once a minute, and every second just after a wake, when the Mac may soon sleep again.
         if [ -n "$topic" ] && [ -e "$remote" ]; then
             if [ "$fresh" -gt 0 ] || [ $((n % 5)) = 0 ]; then
                 schedule
-                if [ "$fresh" -gt 0 ] || [ "$quiet" -ge 6 ]; then
+                if [ "$fresh" -gt 0 ] || [ "$quiet" -ge 11 ]; then
                     quiet=0
                     if poll; then fresh=0; else [ "$fresh" -gt 0 ] && fresh=$((fresh - 1)); fi
                 else
@@ -481,32 +495,27 @@ final class Keeper {
         elif [ -n "$sched" ]; then
             unschedule
         fi
-        # Lid mode every second, so the lid can close soon after an agent starts. The battery and the sleep setting are checked every 5 seconds, and right away before sleep is turned off.
+        # Lid mode every second, so the lid can close soon after an agent starts. The battery is checked every 30 seconds and the sleep setting every 10, and both right away before sleep is turned off. A battery that was low is checked again every 5 seconds.
         want=0
         if [ -e "$flag" ] || requested; then
-            if /usr/bin/pgrep -u "$uid" -x SImulant >/dev/null; then gone=0; else gone=$((gone + 1)); fi
+            if running; then gone=0; else gone=$((gone + 1)); fi
             [ "$gone" -lt 30 ] && want=1
-            if [ "$held" = 0 ] || [ $((n % 5)) = 0 ]; then
-                low=0
-                batt=$(/usr/bin/pmset -g batt)
-                case "$batt" in *"Battery Power"*)
-                    pct=$(printf '%s' "$batt" | /usr/bin/grep -Eo '[0-9]+%' | /usr/bin/head -1 | /usr/bin/tr -d %)
-                    [ -n "$pct" ] && [ "$pct" -le "$limit" ] && low=1;;
-                esac
+            if [ "$held$low" = 00 ] || [ $((n % (low ? 5 : 30))) = 0 ]; then
+                if lowbattery; then low=1; else low=0; fi
             fi
             [ "$low" = 1 ] && want=0
         else
-            gone=0
+            gone=0; low=0
         fi
         if [ "$want" = 1 ]; then
-            if [ "$held" = 0 ] || [ $((n % 5)) = 0 ]; then disabled || /usr/bin/pmset -a disablesleep 1; fi
+            if [ "$held" = 0 ] || [ $((n % 10)) = 0 ]; then disabled || /usr/bin/pmset -a disablesleep 1; fi
             held=1
         elif [ "$held" = 1 ]; then
             /usr/bin/pmset -a disablesleep 0
             held=0
         fi
         n=$(((n + 1) % 3600))
-        /bin/sleep 1 & wait $!
+        pause
     done
 
     """
@@ -514,7 +523,7 @@ final class Keeper {
     nonisolated private static func helperPlist() -> Data {
         let plist: [String: Any] = [
             "Label": helperLabel,
-            "ProgramArguments": ["/bin/sh", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), remoteFlag.path, topicsStamp()],
+            "ProgramArguments": ["/bin/bash", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), remoteFlag.path, topicsStamp()],
             "RunAtLoad": true,
             "KeepAlive": true,
         ]
@@ -557,7 +566,8 @@ final class Keeper {
             put(contents(Data(helperScript.utf8)), helperScriptPath, mode: "644"),
             put(contents(helperPlist()), helperPlistPath, mode: "644"),
             "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
-            "/bin/launchctl bootstrap system \(shellQuote(helperPlistPath))",
+            // The old helper can take a moment to stop, and until then launchd refuses the new one.
+            "{ /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)) || { /bin/sleep 3; /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)); }; }",
         ].joined(separator: " && ")
         return runAsAdmin(command, prompt: "SImulant needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart.") && helperIsInstalled()
     }
