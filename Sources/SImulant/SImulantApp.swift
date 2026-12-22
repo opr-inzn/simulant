@@ -579,15 +579,25 @@ struct ActiveRow: View {
                         .lineLimit(1)
                         .help(thread.title)
                     Spacer(minLength: 0)
-                    Text(elapsed(Int(now.timeIntervalSince(thread.since))))
+                    // A wait has its own time here, and the whole work's is under it.
+                    Text(elapsed(Int(now.timeIntervalSince(thread.waitingSince ?? thread.since))))
                         .font(.system(size: 12))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
-                Text([status, thread.projectName, thread.providerName].filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text([status, thread.projectName, thread.providerName].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    if thread.waitingSince != nil {
+                        Text(elapsed(Int(now.timeIntervalSince(thread.since))))
+                            .monospacedDigit()
+                            .fixedSize()
+                            .help("Time since your prompt")
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
             }
         }
         .contentShape(Rectangle())
@@ -595,12 +605,7 @@ struct ActiveRow: View {
     }
 
     private var status: String {
-        if thread.state == .waiting {
-            // The time on the right is the whole work's, so the wait has its own here.
-            let waited = thread.waitingSince.map { Int(now.timeIntervalSince($0)) } ?? 0
-            if waited < 60 { return "Waiting" }
-            return waited < 3600 ? "Waiting \(waited / 60)m" : "Waiting " + elapsed(waited)
-        }
+        if thread.state == .waiting { return "Waiting" }
         return isPaused ? "Paused for heat" : ""
     }
 }
