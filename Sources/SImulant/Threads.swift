@@ -40,6 +40,8 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     var pending = PendingTool.none
     // When the user's prompt set off the work, which can span several turns: a background command or subagent that finishes starts a new one.
     var workStarted: Date?
+    // When a Claude Code session last wrote something of a turn. Its file can change long after that, as when it is renamed.
+    var lastTurn: Date?
     // When a thread that waits on background work ended its turn.
     var waitingSince: Date?
 
@@ -51,7 +53,7 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     static let t3Scratch = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".t3/scratch").standardizedFileURL.path
 
     func with(state: ThreadState, since: Date) -> AgentThread {
-        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, pending: pending, workStarted: workStarted)
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, pending: pending, workStarted: workStarted, lastTurn: lastTurn)
     }
 }
 
@@ -99,7 +101,7 @@ enum ThreadScanner {
             AND NOT (status = 'cancelled' AND (NOT json_valid(payload_json) OR json_extract(payload_json, '$.startedAt') IS NULL))
             THEN ordinal END), MAX(ordinal)) AS ordinal
           FROM orchestration_v2_projection_runs
-          WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE updated_at > ?1
+          WHERE thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND updated_at > ?1
             UNION SELECT thread_id FROM orchestration_v2_projection_runs WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting'))
           GROUP BY thread_id
         )
@@ -113,7 +115,7 @@ enum ThreadScanner {
                              THEN pt.payload_json END, '$.pendingBackgroundTasks') b
                  WHERE pt.provider_thread_id = r.provider_thread_id
                    AND CASE WHEN b.type = 'object' THEN json_extract(b.value, '$.awaited') END = 1),
-          EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents s
+          (SELECT MAX(s.updated_at) FROM orchestration_v2_projection_subagents s
                  WHERE s.thread_id = r.thread_id AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1),
           CASE WHEN json_valid(r.payload_json) THEN json_extract(r.payload_json, '$.workStartedAt') END
         FROM latest l
@@ -125,7 +127,7 @@ enum ThreadScanner {
         """
         // The subagents a provider runs itself, such as Claude Code's, have no runs of their own. One that T3 Code delegated is a thread with runs, which the query above finds.
         let subagentSQL = """
-        SELECT s.subagent_id, CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.title') END, s.status, s.started_at, p.workspace_root, COALESCE(s.provider_instance_id, s.provider)
+        SELECT s.subagent_id, CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.title') END, s.status, s.started_at, p.workspace_root, COALESCE(s.provider_instance_id, s.provider), s.updated_at
         FROM orchestration_v2_projection_subagents s
         JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id
         LEFT JOIN projection_projects p ON p.project_id = t.project_id
@@ -139,9 +141,11 @@ enum ThreadScanner {
         if let stamp, let cached = t3RowsCache.get(stamp) {
             (rows, subagentRows) = cached
         } else {
-            guard let fresh = SQLiteReader.rows(path, sql, [isoString(cutoff)]) else { return nil }
+            // Opening this database takes longer than reading from it, so both share one connection.
+            let results = SQLiteReader.rows(path, [sql, subagentSQL], [isoString(cutoff)])
+            guard let fresh = results[0] else { return nil }
             // A T3 Code version without this table still shows its threads.
-            let freshSubagents = SQLiteReader.rows(path, subagentSQL, [isoString(cutoff)]) ?? []
+            let freshSubagents = results[1] ?? []
             if let stamp { t3RowsCache.set(stamp, (fresh, freshSubagents)) }
             (rows, subagentRows) = (fresh, freshSubagents)
         }
@@ -149,6 +153,8 @@ enum ThreadScanner {
         func provider(_ instance: String) -> String {
             providers[instance] ?? t3DriverName(instance)
         }
+        // The rows are kept while the database does not change, so a subagent that T3 Code left marked as running when it quit is checked for its age here too.
+        func isFresh(_ updated: String?) -> Bool { updated.flatMap(parseDate).map { $0 > cutoff } ?? false }
         var latest: [String: (ordinal: Int, thread: AgentThread)] = [:]
         for row in rows {
             guard let id = row[0], let status = row[2], let started = row[3].flatMap(parseDate) else { continue }
@@ -166,7 +172,7 @@ enum ThreadScanner {
             let ended = row[4].flatMap(parseDate) ?? started
             let waitsOnCommand = state == .done && row[9] == "1" && Date().timeIntervalSince(ended) < 2 * 3600
             // It waits the same way on subagents that are still running, which wake it when they finish.
-            let waitsOnWork = waitsOnCommand || (state == .done && row[10] == "1")
+            let waitsOnWork = waitsOnCommand || (state == .done && isFresh(row[10]))
             if waitsOnWork { state = .waiting }
             if !state.isActive, ended <= cutoff { continue }
             // A run that finished background work started carries the time the user's prompt set the work off, so the time does not start over with each one.
@@ -174,7 +180,7 @@ enum ThreadScanner {
             latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider(row[8] ?? ""), pending: waitsOnWork ? .tool : .none, waitingSince: waitsOnWork ? ended : nil))
         }
         let subagents = subagentRows.compactMap { row -> AgentThread? in
-            guard let id = row[0], let started = row[3].flatMap(parseDate) else { return nil }
+            guard let id = row[0], let started = row[3].flatMap(parseDate), isFresh(row[6]) else { return nil }
             return AgentThread(id: "t3:" + id, title: row[1] ?? "Subagent", source: .t3, state: row[2] == "waiting" ? .waiting : .working, since: started, project: ProjectRoot.of(row[4]), provider: provider(row[5] ?? ""))
         }
         return latest.values.map(\.thread) + subagents
@@ -303,12 +309,12 @@ enum ThreadScanner {
                 if !subagents.isEmpty, !thread.state.isActive {
                     thread = parsed.with(state: parsed.pending == .tool ? .working : .waiting, since: parsed.workStarted ?? parsed.since)
                     thread.pending = .tool
-                    if thread.state == .waiting { thread.waitingSince = modified }
+                    if thread.state == .waiting { thread.waitingSince = parsed.lastTurn ?? modified }
                 }
                 threads += subagents
                 // A session that was quit in the middle of a turn leaves a transcript that looks like it is still going.
                 if thread.state.isActive, !isOpen, Date().timeIntervalSince(modified) >= 30 {
-                    thread = thread.with(state: .stopped, since: modified)
+                    thread = thread.with(state: .stopped, since: thread.lastTurn ?? modified)
                 }
                 threads.append(thread)
             }
@@ -360,7 +366,7 @@ enum ThreadScanner {
 
     private static func settle(_ thread: AgentThread, modified: Date) -> AgentThread {
         let state = claudeState(endedTurn: false, pending: thread.pending, modified: modified)
-        return thread.with(state: state, since: state.isActive ? thread.since : modified)
+        return thread.with(state: state, since: state.isActive ? thread.since : thread.lastTurn ?? modified)
     }
 
     // A question waits on the user at once. A tool that has not returned, such as a long build, is working however quiet the file is.
@@ -384,6 +390,7 @@ enum ThreadScanner {
         var title: String?
         var lastPrompt: String?
         var promptTime: Date?
+        var lastTurn: Date?
         var endedTurn = false
         var interrupted = false
         var sawTurn = false
@@ -400,6 +407,7 @@ enum ThreadScanner {
             case "user":
                 // A notice saved to the transcript only, such as a background command reported stopped when the app reopens a session, never reaches Claude and starts no turn.
                 if object["queueTranscriptOnly"] as? Bool == true { continue }
+                let time = (object["timestamp"] as? String).flatMap(parseDate)
                 let content = (object["message"] as? [String: Any])?["content"]
                 let blocks = content as? [[String: Any]] ?? []
                 for block in blocks where block["type"] as? String == "tool_result" {
@@ -410,6 +418,7 @@ enum ThreadScanner {
                     if text.hasPrefix("[Request interrupted by user") {
                         interrupted = true
                         tools = [:]
+                        lastTurn = time ?? lastTurn
                         continue
                     }
                     // Claude Code's own notes and commands it runs itself, such as /login, are written as user messages but start no turn.
@@ -418,12 +427,13 @@ enum ThreadScanner {
                     if isNote || object["isCompactSummary"] as? Bool == true || localPrefixes.contains(where: text.hasPrefix) { continue }
                     // A finished background command or subagent wakes Claude with a message of its own, which goes on with the work the last prompt began.
                     let isWake = (object["origin"] as? [String: Any])?["kind"] as? String == "task-notification"
-                    if !isWake || promptTime == nil { promptTime = (object["timestamp"] as? String).flatMap(parseDate) }
+                    if !isWake || promptTime == nil { promptTime = time }
                     endedTurn = false
                     interrupted = false
                     sawTurn = true
                     tools = [:]
                 }
+                lastTurn = time ?? lastTurn
             case "assistant":
                 let message = object["message"] as? [String: Any]
                 for block in message?["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
@@ -432,6 +442,7 @@ enum ThreadScanner {
                 endedTurn = message?["stop_reason"] as? String == "end_turn"
                 // A turn that fails, such as at a usage limit, ends with the error and no end_turn.
                 interrupted = object["isApiErrorMessage"] as? Bool == true
+                lastTurn = (object["timestamp"] as? String).flatMap(parseDate) ?? lastTurn
                 sawTurn = true
             default: break
             }
@@ -441,7 +452,7 @@ enum ThreadScanner {
         let pending: PendingTool = tools.isEmpty ? .none : tools.values.contains(where: questionTools.contains) ? .question : .tool
         let state = interrupted ? .stopped : claudeState(endedTurn: endedTurn, pending: pending, modified: modified)
         let name = title ?? lastPrompt.map(firstLine) ?? "Claude Code session"
-        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd), pending: pending, workStarted: promptTime)
+        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : lastTurn ?? modified, project: ProjectRoot.of(cwd), pending: pending, workStarted: promptTime, lastTurn: lastTurn)
     }
 
     // MARK: Antigravity
@@ -945,24 +956,36 @@ enum SQLiteReader {
     }
 
     static func rows(_ path: String, _ sql: String, _ arguments: [String] = []) -> [[String?]]? {
-        guard FileManager.default.fileExists(atPath: path) else { return [] }
-        let (rows, code) = query(path, sql, arguments, mode: "mode=ro")
-        if let rows { return rows }
+        rows(path, [sql], arguments)[0]
+    }
+
+    // Runs several queries, each with the same arguments, on one connection. A query that fails gives nil and leaves the others alone.
+    static func rows(_ path: String, _ queries: [String], _ arguments: [String]) -> [[[String?]]?] {
+        guard FileManager.default.fileExists(atPath: path) else { return queries.map { _ in [] } }
+        let (results, code) = run(path, queries, arguments, mode: "mode=ro")
+        if results[0] != nil { return results }
         // A database in WAL mode cannot be opened read-only without its -shm file, which is gone when nothing has the database open.
         // Only then, with no journal or unsaved WAL changes that an unchanging read would miss, is it read as an unchanging file.
         let fm = FileManager.default
         let walSize = (try? fm.attributesOfItem(atPath: path + "-wal"))?[.size] as? Int ?? 0
-        guard code & 0xff == SQLITE_CANTOPEN, !fm.fileExists(atPath: path + "-shm"), !fm.fileExists(atPath: path + "-journal"), walSize == 0 else { return nil }
-        return query(path, sql, arguments, mode: "immutable=1").rows
+        guard code & 0xff == SQLITE_CANTOPEN, !fm.fileExists(atPath: path + "-shm"), !fm.fileExists(atPath: path + "-journal"), walSize == 0 else { return results }
+        return run(path, queries, arguments, mode: "immutable=1").results
     }
 
-    private static func query(_ path: String, _ sql: String, _ arguments: [String], mode: String) -> (rows: [[String?]]?, code: Int32) {
-        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return (nil, SQLITE_ERROR) }
+    // The code is the first query's.
+    private static func run(_ path: String, _ queries: [String], _ arguments: [String], mode: String) -> (results: [[[String?]]?], code: Int32) {
+        let none = [[[String?]]?](repeating: nil, count: queries.count)
+        guard let encoded = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return (none, SQLITE_ERROR) }
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         let opened = sqlite3_open_v2("file:\(encoded)?\(mode)", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
-        guard opened == SQLITE_OK else { return (nil, opened) }
+        guard opened == SQLITE_OK else { return (none, opened) }
         sqlite3_busy_timeout(db, 500)
+        let answers = queries.map { query(db, $0, arguments) }
+        return (answers.map(\.rows), answers[0].code)
+    }
+
+    private static func query(_ db: OpaquePointer?, _ sql: String, _ arguments: [String]) -> (rows: [[String?]]?, code: Int32) {
         var statement: OpaquePointer?
         defer { sqlite3_finalize(statement) }
         let prepared = sqlite3_prepare_v2(db, sql, -1, &statement, nil)
