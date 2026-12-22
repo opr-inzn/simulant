@@ -37,7 +37,6 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     let since: Date
     let project: String
     var provider = ""
-    var driver = ""
     var pending = PendingTool.none
 
     // T3 Code runs a thread that has no project in its scratch folder and calls it No Project.
@@ -48,7 +47,7 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     static let t3Scratch = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".t3/scratch").standardizedFileURL.path
 
     func with(state: ThreadState, since: Date) -> AgentThread {
-        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, driver: driver, pending: pending)
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, pending: pending)
     }
 }
 
@@ -73,7 +72,7 @@ enum ThreadScanner {
     private static let cache = ParseCache<AgentThread?>()
     private static let stepCache = ParseCache<Int?>()
     private static let museProgress = ParseCache<MuseProgress>()
-    private static let providerCache = ParseCache<[String: (name: String, driver: String)]>()
+    private static let providerCache = ParseCache<[String: String]>()
     private static let t3RowsCache = StampCache<(threads: [[String?]], subagents: [[String?]])>()
     private static let t3VibeIdsCache = StampCache<String>()
     private static let codexRowsCache = StampCache<[[String?]]>()
@@ -136,8 +135,8 @@ enum ThreadScanner {
             (rows, subagentRows) = (fresh, freshSubagents)
         }
         let providers = t3ProviderNames()
-        func provider(_ instance: String) -> (name: String, driver: String) {
-            providers[instance] ?? (name: t3DriverName(instance), driver: instance)
+        func provider(_ instance: String) -> String {
+            providers[instance] ?? t3DriverName(instance)
         }
         var latest: [String: (ordinal: Int, thread: AgentThread)] = [:]
         for row in rows {
@@ -160,30 +159,27 @@ enum ThreadScanner {
             if waitsOnWork { state = .waiting }
             if !state.isActive, ended <= cutoff { continue }
             let since = state.isActive && !waitsOnWork ? started : ended
-            let provider = provider(row[8] ?? "")
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver, pending: waitsOnWork ? .tool : .none))
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider(row[8] ?? ""), pending: waitsOnWork ? .tool : .none))
         }
         let subagents = subagentRows.compactMap { row -> AgentThread? in
             guard let id = row[0], let started = row[3].flatMap(parseDate) else { return nil }
-            let provider = provider(row[5] ?? "")
-            return AgentThread(id: "t3:" + id, title: row[1] ?? "Subagent", source: .t3, state: row[2] == "waiting" ? .waiting : .working, since: started, project: ProjectRoot.of(row[4]), provider: provider.name, driver: provider.driver)
+            return AgentThread(id: "t3:" + id, title: row[1] ?? "Subagent", source: .t3, state: row[2] == "waiting" ? .waiting : .working, since: started, project: ProjectRoot.of(row[4]), provider: provider(row[5] ?? ""))
         }
         return latest.values.map(\.thread) + subagents
     }
 
     // T3 Code names each provider instance in its settings; an instance without a name shows its driver's name, as T3 Code does.
-    // The driver is kept for the icon color, with an ACP agent's instance id standing in for its driver so Mistral Vibe stays apart from other ACP agents.
-    private static func t3ProviderNames() -> [String: (name: String, driver: String)] {
+    private static func t3ProviderNames() -> [String: String] {
         let url = home.appending(path: ".t3/userdata/settings.json")
         guard let modified = modificationDate(url.path) else { return [:] }
         if let cached = providerCache.get(url.path, modified) { return cached }
         guard let data = try? Data(contentsOf: url),
               let settings = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let instances = settings["providerInstances"] as? [String: [String: Any]] else { return [:] }
-        let names: [String: (name: String, driver: String)] = instances.reduce(into: [:]) { names, entry in
+        let names: [String: String] = instances.reduce(into: [:]) { names, entry in
             let name = (entry.value["displayName"] as? String)?.trimmingCharacters(in: .whitespaces)
             let driver = entry.value["driver"] as? String ?? entry.key
-            names[entry.key] = (name?.isEmpty == false ? name! : t3DriverName(driver), driver == "acpRegistry" ? entry.key : driver)
+            names[entry.key] = name?.isEmpty == false ? name! : t3DriverName(driver)
         }
         providerCache.set(url.path, modified, names)
         return names

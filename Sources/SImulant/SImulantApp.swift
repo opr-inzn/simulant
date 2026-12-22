@@ -642,27 +642,22 @@ extension AgentThread {
 }
 
 extension AgentThread {
-    // The color follows the provider's family, so every Claude provider is orange whatever T3 Code calls it. The motion shows the state.
+    // Each project keeps one color, like the shape of its icon, whatever agent works on it. The motion shows the state.
     var color: Color {
-        let family = switch source {
-        case .codex: "codex"
-        case .claudeCode: "claudeAgent"
-        case .antigravity: "antigravity"
-        case .muse: "muse"
-        case .vibe: "mistral"
-        // T3 Code runs Grok Build on its Cursor driver, so the name it gives the provider tells them apart.
-        case .t3: (driver + " " + provider).lowercased()
-        }
-        if family.hasPrefix("claude") { return Color(red: 0.98, green: 0.62, blue: 0.26) }
-        if family.hasPrefix("codex") { return Color(red: 0.70, green: 0.52, blue: 0.98) }
-        if family.hasPrefix("antigravity") { return Color(red: 0.40, green: 0.82, blue: 0.48) }
-        if family.hasPrefix("muse") { return Color(red: 0.42, green: 0.60, blue: 0.98) }
-        if family.contains("mistral") || family.contains("vibe") { return Color(red: 0.96, green: 0.78, blue: 0.28) }
-        if family.contains("grok") { return Color(red: 0.80, green: 0.82, blue: 0.86) }
-        let others = [Color(red: 0.96, green: 0.45, blue: 0.66), Color(red: 0.30, green: 0.80, blue: 0.86), Color(red: 0.72, green: 0.84, blue: 0.36)]
-        var random = SeededRandom(seed: family)
-        return others[random.next(others.count)]
+        var random = SeededRandom(seed: "color:" + iconSeed)
+        return Self.colors[random.next(Self.colors.count)]
     }
+
+    private static let colors = [
+        Color(red: 0.98, green: 0.62, blue: 0.26), // orange
+        Color(red: 0.70, green: 0.52, blue: 0.98), // purple
+        Color(red: 0.40, green: 0.82, blue: 0.48), // green
+        Color(red: 0.42, green: 0.60, blue: 0.98), // blue
+        Color(red: 0.96, green: 0.45, blue: 0.66), // pink
+        Color(red: 0.30, green: 0.80, blue: 0.86), // cyan
+        Color(red: 0.97, green: 0.84, blue: 0.32), // yellow
+        Color(red: 0.96, green: 0.42, blue: 0.36), // red
+    ]
 }
 
 private func ago(_ seconds: Int) -> String {
