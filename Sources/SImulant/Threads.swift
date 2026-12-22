@@ -71,6 +71,8 @@ enum ThreadScanner {
         cache.prune(before: cutoff)
         stepCache.prune(before: cutoff)
         museProgress.prune(before: cutoff)
+        claudeProgress.prune(before: cutoff)
+        codexProgress.prune(before: cutoff)
         // A thread can be written to long after its last turn, as when Codex saves a changed setting, which does not make it recent.
         return threads.filter { $0.state.isActive || $0.since > cutoff }
     }
@@ -79,6 +81,8 @@ enum ThreadScanner {
     private static let cache = ParseCache<AgentThread?>()
     private static let stepCache = ParseCache<Int?>()
     private static let museProgress = ParseCache<MuseProgress>()
+    private static let claudeProgress = ParseCache<ClaudeProgress>()
+    private static let codexProgress = ParseCache<CodexProgress>()
     private static let transcripts = TranscriptIndex()
     private static let providerCache = ParseCache<[String: String]>()
     private static let t3RowsCache = StampCache<(threads: [[String?]], subagents: [[String?]])>()
@@ -126,12 +130,14 @@ enum ThreadScanner {
           AND (r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') OR r.completed_at > ?1)
         """
         // The subagents a provider runs itself, such as Claude Code's, have no runs of their own. One that T3 Code delegated is a thread with runs, which the query above finds.
+        // A subagent that changes also updates its thread, so here too only threads updated since the cutoff are looked at.
         let subagentSQL = """
         SELECT s.subagent_id, CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.title') END, s.status, s.started_at, p.workspace_root, COALESCE(s.provider_instance_id, s.provider), s.updated_at
         FROM orchestration_v2_projection_subagents s
         JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id
         LEFT JOIN projection_projects p ON p.project_id = t.project_id
-        WHERE s.origin = 'provider_native' AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1
+        WHERE s.thread_id IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND updated_at > ?1)
+          AND s.origin = 'provider_native' AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1
           AND t.deleted_at IS NULL AND t.archived_at IS NULL
         """
         let path = home.appending(path: ".t3/userdata/statev2.sqlite").path
@@ -259,26 +265,16 @@ enum ThreadScanner {
             guard thread.state.isActive, age > staleAfter else { return thread }
             return thread.with(state: .stopped, since: modified)
         }
-        var state = ThreadState.stopped
-        var since = modified
-        var sawTurn = false
-        for line in tailLineData(rollout) where line.range(of: eventMsgMarker) != nil {
-            guard let object = json(line), object["type"] as? String == "event_msg",
-                  let type = (object["payload"] as? [String: Any])?["type"] as? String,
-                  let time = (object["timestamp"] as? String).flatMap(parseDate) else { continue }
-            switch type {
-            case "task_started": state = .working; since = time; sawTurn = true
-            case "task_complete": state = .done; since = time; sawTurn = true
-            case "turn_aborted": state = .stopped; since = time; sawTurn = true
-            default:
-                if type.hasSuffix("approval_request") || type == "request_user_input" {
-                    if state == .working { state = .waiting }
-                } else if state == .waiting {
-                    state = .working
-                }
-            }
+        var progress = codexProgress.latest(rollout) ?? CodexProgress()
+        let lines = progress.position.newLines(rollout)
+        if progress.position.restarted { progress = CodexProgress(position: progress.position) }
+        for line in lines where line.range(of: eventMsgMarker) != nil {
+            if let object = json(line) { progress.read(object) }
         }
-        if !sawTurn, age < 30 { state = .working }
+        codexProgress.set(rollout, modified, progress)
+        var state = progress.state ?? .stopped
+        var since = progress.since ?? modified
+        if progress.state == nil, age < 30 { state = .working }
         if state.isActive, age > staleAfter { state = .stopped; since = modified }
         let thread = AgentThread(id: "codex:" + id, title: title, source: .codex, state: state, since: since, project: ProjectRoot.of(row[3]))
         cache.set(rollout, modified, thread)
@@ -384,75 +380,24 @@ enum ThreadScanner {
 
     private static let questionTools: Set<String> = ["AskUserQuestion", "ExitPlanMode"]
 
-    private static let localPrefixes = ["<command-name>", "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>"]
-
     private static func claudeSession(_ file: URL, modified: Date) -> AgentThread? {
-        var title: String?
-        var lastPrompt: String?
-        var promptTime: Date?
-        var lastTurn: Date?
-        var endedTurn = false
-        var interrupted = false
-        var sawTurn = false
-        var cwd: String?
-        var tools: [String: String] = [:]
-        for line in tailLineData(file.path) {
-            guard let object = json(line), let type = object["type"] as? String else { continue }
-            if object["entrypoint"] as? String == "t3-code" { return nil }
-            cwd = object["cwd"] as? String ?? cwd
-            switch type {
-            case "custom-title": title = object["customTitle"] as? String ?? title
-            case "ai-title", "summary": title = title ?? (object["aiTitle"] ?? object["summary"]) as? String
-            case "last-prompt": lastPrompt = object["lastPrompt"] as? String
-            case "user":
-                // A notice saved to the transcript only, such as a background command reported stopped when the app reopens a session, never reaches Claude and starts no turn.
-                if object["queueTranscriptOnly"] as? Bool == true { continue }
-                let time = (object["timestamp"] as? String).flatMap(parseDate)
-                let content = (object["message"] as? [String: Any])?["content"]
-                let blocks = content as? [[String: Any]] ?? []
-                for block in blocks where block["type"] as? String == "tool_result" {
-                    if let id = block["tool_use_id"] as? String { tools[id] = nil }
-                }
-                let text = content as? String ?? blocks.first { $0["type"] as? String == "text" }?["text"] as? String
-                if let text {
-                    if text.hasPrefix("[Request interrupted by user") {
-                        interrupted = true
-                        tools = [:]
-                        lastTurn = time ?? lastTurn
-                        continue
-                    }
-                    // Claude Code's own notes and commands it runs itself, such as /login, are written as user messages but start no turn.
-                    // The summary that /compact writes starts none either, and when a turn is running it goes on.
-                    let isNote = object["isMeta"] as? Bool == true && (text.hasPrefix("<system-reminder>") || text.hasPrefix("[Image: "))
-                    if isNote || object["isCompactSummary"] as? Bool == true || localPrefixes.contains(where: text.hasPrefix) { continue }
-                    // A finished background command or subagent wakes Claude with a message of its own, which goes on with the work the last prompt began.
-                    let isWake = (object["origin"] as? [String: Any])?["kind"] as? String == "task-notification"
-                    if !isWake || promptTime == nil { promptTime = time }
-                    endedTurn = false
-                    interrupted = false
-                    sawTurn = true
-                    tools = [:]
-                }
-                lastTurn = time ?? lastTurn
-            case "assistant":
-                let message = object["message"] as? [String: Any]
-                for block in message?["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
-                    if let id = block["id"] as? String { tools[id] = block["name"] as? String ?? "" }
-                }
-                endedTurn = message?["stop_reason"] as? String == "end_turn"
-                // A turn that fails, such as at a usage limit, ends with the error and no end_turn.
-                interrupted = object["isApiErrorMessage"] as? Bool == true
-                lastTurn = (object["timestamp"] as? String).flatMap(parseDate) ?? lastTurn
-                sawTurn = true
-            default: break
+        var progress = claudeProgress.latest(file.path) ?? ClaudeProgress()
+        // T3 Code shows the sessions it starts itself.
+        if !progress.isT3 {
+            let lines = progress.position.newLines(file.path)
+            if progress.position.restarted { progress = ClaudeProgress(position: progress.position) }
+            for line in lines where !progress.isT3 {
+                if let object = json(line) { progress.read(object) }
             }
         }
+        claudeProgress.set(file.path, modified, progress)
         // A session where nothing was asked, such as one opened only for /login, is not a thread.
-        guard sawTurn else { return nil }
+        guard !progress.isT3, progress.sawTurn else { return nil }
+        let tools = progress.tools
         let pending: PendingTool = tools.isEmpty ? .none : tools.values.contains(where: questionTools.contains) ? .question : .tool
-        let state = interrupted ? .stopped : claudeState(endedTurn: endedTurn, pending: pending, modified: modified)
-        let name = title ?? lastPrompt.map(firstLine) ?? "Claude Code session"
-        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : lastTurn ?? modified, project: ProjectRoot.of(cwd), pending: pending, workStarted: promptTime, lastTurn: lastTurn)
+        let state = progress.interrupted ? .stopped : claudeState(endedTurn: progress.endedTurn, pending: pending, modified: modified)
+        let name = progress.title ?? progress.lastPrompt.map(firstLine) ?? "Claude Code session"
+        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (progress.promptTime ?? modified) : progress.lastTurn ?? modified, project: ProjectRoot.of(progress.cwd), pending: pending, workStarted: progress.promptTime, lastTurn: progress.lastTurn)
     }
 
     // MARK: Antigravity
@@ -770,6 +715,134 @@ enum ProjectRoot {
     }
 }
 
+// Where reading a transcript stopped. Transcripts only grow, so each look reads only the lines added since the last one, however long the file is.
+struct TranscriptPosition: Sendable {
+    // The first look starts this far from the end, since a transcript can run to many megabytes.
+    static let firstRead: UInt64 = 1 << 20
+    private var offset: UInt64 = 0
+    private var file: UInt64?
+    // The file was replaced or cut short, so what was read from it no longer counts.
+    private(set) var restarted = false
+
+    // The whole lines that were added. A line still being written is read on the next look.
+    mutating func newLines(_ path: String) -> [Data] {
+        restarted = false
+        guard let handle = FileHandle(forReadingAtPath: path) else { return [] }
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else { return [] }
+        let size = UInt64(info.st_size)
+        var skipsPartialLine = false
+        if file != info.st_ino || size < offset {
+            restarted = file != nil
+            file = info.st_ino
+            offset = size > Self.firstRead ? size - Self.firstRead : 0
+            skipsPartialLine = offset > 0
+        }
+        guard size > offset, (try? handle.seek(toOffset: offset)) != nil, let data = try? handle.readToEnd() else { return [] }
+        let newline = UInt8(ascii: "\n")
+        guard let end = data.lastIndex(of: newline) else { return [] }
+        offset += UInt64(end - data.startIndex + 1)
+        var lines = data[..<end].split(separator: newline)
+        if skipsPartialLine, !lines.isEmpty { lines.removeFirst() }
+        return lines
+    }
+}
+
+// What has been read so far from a Codex rollout.
+struct CodexProgress: Sendable {
+    var position = TranscriptPosition()
+    // nil until a turn was seen.
+    var state: ThreadState?
+    var since: Date?
+
+    mutating func read(_ object: [String: Any]) {
+        guard object["type"] as? String == "event_msg", let type = (object["payload"] as? [String: Any])?["type"] as? String,
+              let time = (object["timestamp"] as? String).flatMap(ThreadScanner.parseDate) else { return }
+        switch type {
+        case "task_started": state = .working; since = time
+        case "task_complete": state = .done; since = time
+        case "turn_aborted": state = .stopped; since = time
+        default:
+            if type.hasSuffix("approval_request") || type == "request_user_input" {
+                if state == .working { state = .waiting }
+            } else if state == .waiting {
+                state = .working
+            }
+        }
+    }
+}
+
+// What has been read so far from a Claude Code transcript.
+struct ClaudeProgress: Sendable {
+    var position = TranscriptPosition()
+    var isT3 = false
+    var title: String?
+    var lastPrompt: String?
+    var promptTime: Date?
+    var lastTurn: Date?
+    var endedTurn = false
+    var interrupted = false
+    var sawTurn = false
+    var cwd: String?
+    // The tools that have not returned yet, by the id of their call.
+    var tools: [String: String] = [:]
+
+    private static let localPrefixes = ["<command-name>", "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>"]
+
+    mutating func read(_ object: [String: Any]) {
+        guard let type = object["type"] as? String else { return }
+        if object["entrypoint"] as? String == "t3-code" { isT3 = true; return }
+        cwd = object["cwd"] as? String ?? cwd
+        let time = (object["timestamp"] as? String).flatMap(ThreadScanner.parseDate)
+        switch type {
+        case "custom-title": title = object["customTitle"] as? String ?? title
+        case "ai-title", "summary": title = title ?? (object["aiTitle"] ?? object["summary"]) as? String
+        case "last-prompt": lastPrompt = object["lastPrompt"] as? String
+        case "user":
+            // A notice saved to the transcript only, such as a background command reported stopped when the app reopens a session, never reaches Claude and starts no turn.
+            if object["queueTranscriptOnly"] as? Bool == true { return }
+            let content = (object["message"] as? [String: Any])?["content"]
+            let blocks = content as? [[String: Any]] ?? []
+            for block in blocks where block["type"] as? String == "tool_result" {
+                if let id = block["tool_use_id"] as? String { tools[id] = nil }
+            }
+            let text = content as? String ?? blocks.first { $0["type"] as? String == "text" }?["text"] as? String
+            if let text {
+                if text.hasPrefix("[Request interrupted by user") {
+                    interrupted = true
+                    tools = [:]
+                    lastTurn = time ?? lastTurn
+                    return
+                }
+                // Claude Code's own notes and commands it runs itself, such as /login, are written as user messages but start no turn.
+                // The summary that /compact writes starts none either, and when a turn is running it goes on.
+                let isNote = object["isMeta"] as? Bool == true && (text.hasPrefix("<system-reminder>") || text.hasPrefix("[Image: "))
+                if isNote || object["isCompactSummary"] as? Bool == true || Self.localPrefixes.contains(where: text.hasPrefix) { return }
+                // A finished background command or subagent wakes Claude with a message of its own, which goes on with the work the last prompt began.
+                let isWake = (object["origin"] as? [String: Any])?["kind"] as? String == "task-notification"
+                if !isWake || promptTime == nil { promptTime = time }
+                endedTurn = false
+                interrupted = false
+                sawTurn = true
+                tools = [:]
+            }
+            lastTurn = time ?? lastTurn
+        case "assistant":
+            let message = object["message"] as? [String: Any]
+            for block in message?["content"] as? [[String: Any]] ?? [] where block["type"] as? String == "tool_use" {
+                if let id = block["id"] as? String { tools[id] = block["name"] as? String ?? "" }
+            }
+            endedTurn = message?["stop_reason"] as? String == "end_turn"
+            // A turn that fails, such as at a usage limit, ends with the error and no end_turn.
+            interrupted = object["isApiErrorMessage"] as? Bool == true
+            lastTurn = time ?? lastTurn
+            sawTurn = true
+        default: break
+        }
+    }
+}
+
 // What has been read so far from a Muse Code session file.
 struct MuseProgress: Sendable {
     var offset: UInt64 = 0
@@ -834,8 +907,9 @@ struct MuseProgress: Sendable {
 }
 
 // Finds the Claude Code transcripts that changed lately. Claude Code keeps thousands of them, and looking at each one on every scan used more energy than the rest of SImulant.
-// A folder's date changes when a transcript is added, so its names are read again only then. An older transcript that is written to again belongs to an open session,
-// which is looked at every time, and once a minute all of them are, for a session that Claude Code does not list as open.
+// Claude Code lists its open sessions, so the transcripts looked at every time are those of open sessions and the ones that changed lately. The folders are looked at only when
+// an open session has no known transcript yet, and a folder's names are read again only when its date changed, which adding a transcript does.
+// Once a minute everything is looked at, for a session that Claude Code does not list as open.
 final class TranscriptIndex: @unchecked Sendable {
     private struct Folder {
         var changed: Date
@@ -843,18 +917,45 @@ final class TranscriptIndex: @unchecked Sendable {
         var recent: Set<String> = []
     }
 
-    static let fullCheck: TimeInterval = 60
+    private let fullCheck: TimeInterval
     private let lock = NSLock()
     private var roots: [String: (checked: Date, folders: [String: Folder])] = [:]
+
+    init(fullCheck: TimeInterval = 60) {
+        self.fullCheck = fullCheck
+    }
 
     func recent(in root: String, open: Set<String>?, after cutoff: Date) -> [(path: String, modified: Date)] {
         lock.withLock {
             let now = Date()
             let known = roots[root]
             let age = known.map { now.timeIntervalSince($0.checked) } ?? .infinity
-            let checksAll = open == nil || age < 0 || age >= Self.fullCheck
+            let checksAll = open == nil || age < 0 || age >= fullCheck
             let openNames = Set((open ?? []).map { $0 + ".jsonl" })
             var found: [(path: String, modified: Date)] = []
+            // Adds the files that changed since the cutoff, and remembers them for the next look.
+            func look(at files: Set<String>, in path: String, _ folder: inout Folder) {
+                folder.recent = []
+                for file in files {
+                    guard let modified = Self.modified(path + "/" + file), modified > cutoff else { continue }
+                    folder.recent.insert(file)
+                    found.append((path + "/" + file, modified))
+                }
+            }
+            if !checksAll, let known {
+                var missing = openNames
+                var watched: [(name: String, files: Set<String>)] = []
+                for (name, folder) in known.folders {
+                    let isOpen = openNames.intersection(folder.names)
+                    missing.subtract(isOpen)
+                    let files = folder.recent.union(isOpen)
+                    if !files.isEmpty { watched.append((name, files)) }
+                }
+                if missing.isEmpty {
+                    for (name, files) in watched { look(at: files, in: root + "/" + name, &roots[root]!.folders[name]!) }
+                    return found
+                }
+            }
             var folders: [String: Folder] = [:]
             for name in Self.names(in: root) ?? [] {
                 let path = root + "/" + name
@@ -868,13 +969,7 @@ final class TranscriptIndex: @unchecked Sendable {
                     guard let names = Self.names(in: path) else { continue }
                     (folder, isSame) = (Folder(changed: changed, names: Set(names.filter { $0.hasSuffix(".jsonl") })), false)
                 }
-                let checked = checksAll || !isSame ? folder.names : folder.recent.union(openNames.intersection(folder.names))
-                folder.recent = []
-                for file in checked {
-                    guard let modified = Self.modified(path + "/" + file), modified > cutoff else { continue }
-                    folder.recent.insert(file)
-                    found.append((path + "/" + file, modified))
-                }
+                look(at: checksAll || !isSame ? folder.names : folder.recent.union(openNames.intersection(folder.names)), in: path, &folder)
                 folders[name] = folder
             }
             roots[root] = (checksAll ? now : known?.checked ?? now, folders)
