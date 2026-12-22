@@ -595,7 +595,12 @@ struct ActiveRow: View {
     }
 
     private var status: String {
-        if thread.state == .waiting { return "Waiting" }
+        if thread.state == .waiting {
+            // The time on the right is the whole work's, so the wait has its own here.
+            let waited = thread.waitingSince.map { Int(now.timeIntervalSince($0)) } ?? 0
+            if waited < 60 { return "Waiting" }
+            return waited < 3600 ? "Waiting \(waited / 60)m" : "Waiting " + elapsed(waited)
+        }
         return isPaused ? "Paused for heat" : ""
     }
 }

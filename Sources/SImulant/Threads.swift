@@ -38,6 +38,10 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     let project: String
     var provider = ""
     var pending = PendingTool.none
+    // When the user's prompt set off the work, which can span several turns: a background command or subagent that finishes starts a new one.
+    var workStarted: Date?
+    // When a thread that waits on background work ended its turn.
+    var waitingSince: Date?
 
     // T3 Code runs a thread that has no project in its scratch folder and calls it No Project.
     var projectName: String {
@@ -47,7 +51,7 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     static let t3Scratch = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".t3/scratch").standardizedFileURL.path
 
     func with(state: ThreadState, since: Date) -> AgentThread {
-        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, pending: pending)
+        AgentThread(id: id, title: title, source: source, state: state, since: since, project: project, provider: provider, pending: pending, workStarted: workStarted)
     }
 }
 
@@ -104,7 +108,8 @@ enum ThreadScanner {
                  WHERE pt.provider_thread_id = r.provider_thread_id
                    AND CASE WHEN b.type = 'object' THEN json_extract(b.value, '$.awaited') END = 1),
           EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents s
-                 WHERE s.thread_id = r.thread_id AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1)
+                 WHERE s.thread_id = r.thread_id AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1),
+          CASE WHEN json_valid(r.payload_json) THEN json_extract(r.payload_json, '$.workStartedAt') END
         FROM latest l
         JOIN orchestration_v2_projection_runs r ON r.thread_id = l.thread_id AND r.ordinal = l.ordinal
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
@@ -150,7 +155,7 @@ enum ThreadScanner {
             default: .stopped
             }
             // An agent that ended its turn to wait on a background command, such as a long build, waits as T3 Code shows it,
-            // timed from when the wait began, and keeps the Mac awake: T3 Code wakes it with a new run when the command ends.
+            // and keeps the Mac awake: T3 Code wakes it with a new run when the command ends.
             // Past two hours, Claude Code has stopped the command.
             let ended = row[4].flatMap(parseDate) ?? started
             let waitsOnCommand = state == .done && row[9] == "1" && Date().timeIntervalSince(ended) < 2 * 3600
@@ -158,8 +163,9 @@ enum ThreadScanner {
             let waitsOnWork = waitsOnCommand || (state == .done && row[10] == "1")
             if waitsOnWork { state = .waiting }
             if !state.isActive, ended <= cutoff { continue }
-            let since = state.isActive && !waitsOnWork ? started : ended
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider(row[8] ?? ""), pending: waitsOnWork ? .tool : .none))
+            // A run that finished background work started carries the time the user's prompt set the work off, so the time does not start over with each one.
+            let since = state.isActive ? row[11].flatMap(parseDate) ?? started : ended
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider(row[8] ?? ""), pending: waitsOnWork ? .tool : .none, waitingSince: waitsOnWork ? ended : nil))
         }
         let subagents = subagentRows.compactMap { row -> AgentThread? in
             guard let id = row[0], let started = row[3].flatMap(parseDate) else { return nil }
@@ -291,8 +297,9 @@ enum ThreadScanner {
                     let subagents = isOpen ? claudeSubagents(of: thread, file) : []
                     // A session whose subagents still run is not over: they work inside its turn, which writes nothing meanwhile, or in the background, and wake it when they finish.
                     if !subagents.isEmpty, !thread.state.isActive {
-                        thread = parsed.with(state: parsed.pending == .tool ? .working : .waiting, since: parsed.since)
+                        thread = parsed.with(state: parsed.pending == .tool ? .working : .waiting, since: parsed.workStarted ?? parsed.since)
                         thread.pending = .tool
+                        if thread.state == .waiting { thread.waitingSince = modified }
                     }
                     threads += subagents
                     // A session that was quit in the middle of a turn leaves a transcript that looks like it is still going.
@@ -406,7 +413,9 @@ enum ThreadScanner {
                     // The summary that /compact writes starts none either, and when a turn is running it goes on.
                     let isNote = object["isMeta"] as? Bool == true && (text.hasPrefix("<system-reminder>") || text.hasPrefix("[Image: "))
                     if isNote || object["isCompactSummary"] as? Bool == true || localPrefixes.contains(where: text.hasPrefix) { continue }
-                    promptTime = (object["timestamp"] as? String).flatMap(parseDate)
+                    // A finished background command or subagent wakes Claude with a message of its own, which goes on with the work the last prompt began.
+                    let isWake = (object["origin"] as? [String: Any])?["kind"] as? String == "task-notification"
+                    if !isWake || promptTime == nil { promptTime = (object["timestamp"] as? String).flatMap(parseDate) }
                     endedTurn = false
                     interrupted = false
                     sawTurn = true
@@ -429,7 +438,7 @@ enum ThreadScanner {
         let pending: PendingTool = tools.isEmpty ? .none : tools.values.contains(where: questionTools.contains) ? .question : .tool
         let state = interrupted ? .stopped : claudeState(endedTurn: endedTurn, pending: pending, modified: modified)
         let name = title ?? lastPrompt.map(firstLine) ?? "Claude Code session"
-        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd), pending: pending)
+        return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd), pending: pending, workStarted: promptTime)
     }
 
     // MARK: Antigravity
