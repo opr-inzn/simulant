@@ -69,7 +69,8 @@ enum ThreadScanner {
         cache.prune(before: cutoff)
         stepCache.prune(before: cutoff)
         museProgress.prune(before: cutoff)
-        return threads
+        // A thread can be written to long after its last turn, as when Codex saves a changed setting, which does not make it recent.
+        return threads.filter { $0.state.isActive || $0.since > cutoff }
     }
 
     private static let home = FileManager.default.homeDirectoryForCurrentUser

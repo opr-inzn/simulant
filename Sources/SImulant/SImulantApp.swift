@@ -669,7 +669,8 @@ private func ago(_ seconds: Int) -> String {
     let s = max(seconds, 0)
     if s < 60 { return "now" }
     if s < 3600 { return "\(s / 60)m ago" }
-    return "\(s / 3600)h ago"
+    if s < 86400 { return "\(s / 3600)h ago" }
+    return s < 2 * 86400 ? "1 day ago" : "\(s / 86400) days ago"
 }
 
 private func elapsed(_ seconds: Int) -> String {
