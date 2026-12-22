@@ -52,14 +52,32 @@ private final class LightNSView: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        // The view hosts its own layer, which counts from the top left like the icon's canvas.
-        let root = CALayer()
-        root.isGeometryFlipped = true
-        layer = root
+        layer = CALayer()
         wantsLayer = true
     }
 
+    // Counts from the top left like the icon's canvas. AppKit sets the layer's isGeometryFlipped from this, and undoes it when it is only set on the layer.
+    override var isFlipped: Bool { true }
+
     required init?(coder: NSCoder) { nil }
+
+    private static let glowRadius = 9.0
+    private static var glows: [CGColor: CGImage] = [:]
+
+    // The glow of a circle 7 points wide, blurred by 2.5 points. It is drawn once for each color, so moving it only moves a picture.
+    private static func glow(_ color: CGColor) -> CGImage? {
+        if let known = glows[color] { return known }
+        let scale = 2.0, side = Int(2 * glowRadius * scale), middle = glowRadius * scale
+        let stops = (0...8).map { Double($0) / 8 }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let gradient = CGGradient(colorsSpace: space, colors: stops.map { color.copy(alpha: $0 == 1 ? 0 : 0.66 * exp(-pow($0 * glowRadius, 2) / 18))! } as CFArray, locations: stops.map { CGFloat($0) }) else { return nil }
+        let center = CGPoint(x: middle, y: middle)
+        context.drawRadialGradient(gradient, startCenter: center, startRadius: 0, endCenter: center, endRadius: middle, options: [])
+        let image = context.makeImage()
+        glows[color] = image
+        return image
+    }
 
     // Clicks are for the row.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -128,16 +146,9 @@ private final class LightNSView: NSView {
             layer.addSublayer(ring)
         }
 
-        // The glow of a circle 7 points wide, blurred by 2.5 points.
-        let glow = CAGradientLayer()
-        let radius = 9.0
-        glow.type = .radial
-        glow.bounds = CGRect(x: 0, y: 0, width: 2 * radius, height: 2 * radius)
-        glow.startPoint = CGPoint(x: 0.5, y: 0.5)
-        glow.endPoint = CGPoint(x: 1, y: 1)
-        let stops = (0...8).map { Double($0) / 8 }
-        glow.locations = stops.map { NSNumber(value: $0) }
-        glow.colors = stops.map { color.copy(alpha: $0 == 1 ? 0 : 0.66 * exp(-pow($0 * radius, 2) / 18))! }
+        let glow = CALayer()
+        glow.bounds = CGRect(x: 0, y: 0, width: 2 * Self.glowRadius, height: 2 * Self.glowRadius)
+        glow.contents = Self.glow(color)
         follow(glow, behind: 0)
         follow(dot(2.4, CGColor(gray: 1, alpha: 1)), behind: 0)
     }
