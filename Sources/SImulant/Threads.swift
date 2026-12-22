@@ -206,7 +206,8 @@ enum ThreadScanner {
 
     private static func codex(after cutoff: Date) -> [AgentThread]? {
         let sql = """
-        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message), rollout_path, cwd, updated_at
+        SELECT id, COALESCE(NULLIF(name, ''), NULLIF(title, ''), first_user_message), rollout_path, cwd, updated_at,
+          source, agent_path, agent_nickname
         FROM threads
         WHERE archived = 0 AND updated_at > ? AND COALESCE(originator, '') NOT IN ('T3 Code', 't3code_desktop')
         """
@@ -221,41 +222,53 @@ enum ThreadScanner {
             if let stamp { codexRowsCache.set(stamp, fresh) }
             rows = fresh
         }
+        // A subagent is listed only while it runs. The guardian, which checks commands before Codex runs them, is part of the thread it checks.
         return rows.compactMap { row in
-            guard let id = row[0], let rollout = row[2] else { return nil }
-            if let updatedAt = row[4].flatMap(Int.init), updatedAt <= cutoffSec { return nil }
-            let modified = modificationDate(rollout) ?? .distantPast
-            let age = Date().timeIntervalSince(modified)
-            let title = firstLine(row[1] ?? "Codex thread")
-            if let cached = cache.get(rollout, modified), let thread = cached, thread.title == title {
-                guard thread.state.isActive, age > staleAfter else { return thread }
-                return thread.with(state: .stopped, since: modified)
-            }
-            var state = ThreadState.stopped
-            var since = modified
-            var sawTurn = false
-            for line in tailLineData(rollout) where line.range(of: eventMsgMarker) != nil {
-                guard let object = json(line), object["type"] as? String == "event_msg",
-                      let type = (object["payload"] as? [String: Any])?["type"] as? String,
-                      let time = (object["timestamp"] as? String).flatMap(parseDate) else { continue }
-                switch type {
-                case "task_started": state = .working; since = time; sawTurn = true
-                case "task_complete": state = .done; since = time; sawTurn = true
-                case "turn_aborted": state = .stopped; since = time; sawTurn = true
-                default:
-                    if type.hasSuffix("approval_request") || type == "request_user_input" {
-                        if state == .working { state = .waiting }
-                    } else if state == .waiting {
-                        state = .working
-                    }
-                }
-            }
-            if !sawTurn, age < 30 { state = .working }
-            if state.isActive, age > staleAfter { state = .stopped; since = modified }
-            let thread = AgentThread(id: "codex:" + id, title: title, source: .codex, state: state, since: since, project: ProjectRoot.of(row[3]))
-            cache.set(rollout, modified, thread)
+            // The source is a word such as cli, or for a subagent an object that says what started it.
+            let subagent = row[5].flatMap { json(Data($0.utf8)) }?["subagent"]
+            if (subagent as? [String: Any])?["other"] as? String == "guardian" { return nil }
+            guard let thread = codexThread(row, cutoffSec: cutoffSec), subagent == nil || thread.state.isActive else { return nil }
             return thread
         }
+    }
+
+    private static func codexThread(_ row: [String?], cutoffSec: Int) -> AgentThread? {
+        guard let id = row[0], let rollout = row[2] else { return nil }
+        if let updatedAt = row[4].flatMap(Int.init), updatedAt <= cutoffSec { return nil }
+        let modified = modificationDate(rollout) ?? .distantPast
+        let age = Date().timeIntervalSince(modified)
+        // A subagent has no title, only a path such as /root/flow_audit and a nickname.
+        let task = row[6]?.split(separator: "/").last?.replacingOccurrences(of: "_", with: " ")
+        let taskTitle = task.map { $0.prefix(1).uppercased() + $0.dropFirst() }
+        let title = [row[1], taskTitle, row[7]].compactMap { $0 }.first { !$0.isEmpty }.map(firstLine) ?? "Codex thread"
+        if let cached = cache.get(rollout, modified), let thread = cached, thread.title == title {
+            guard thread.state.isActive, age > staleAfter else { return thread }
+            return thread.with(state: .stopped, since: modified)
+        }
+        var state = ThreadState.stopped
+        var since = modified
+        var sawTurn = false
+        for line in tailLineData(rollout) where line.range(of: eventMsgMarker) != nil {
+            guard let object = json(line), object["type"] as? String == "event_msg",
+                  let type = (object["payload"] as? [String: Any])?["type"] as? String,
+                  let time = (object["timestamp"] as? String).flatMap(parseDate) else { continue }
+            switch type {
+            case "task_started": state = .working; since = time; sawTurn = true
+            case "task_complete": state = .done; since = time; sawTurn = true
+            case "turn_aborted": state = .stopped; since = time; sawTurn = true
+            default:
+                if type.hasSuffix("approval_request") || type == "request_user_input" {
+                    if state == .working { state = .waiting }
+                } else if state == .waiting {
+                    state = .working
+                }
+            }
+        }
+        if !sawTurn, age < 30 { state = .working }
+        if state.isActive, age > staleAfter { state = .stopped; since = modified }
+        let thread = AgentThread(id: "codex:" + id, title: title, source: .codex, state: state, since: since, project: ProjectRoot.of(row[3]))
+        cache.set(rollout, modified, thread)
+        return thread
     }
 
     // MARK: Claude Code
