@@ -63,7 +63,7 @@ final class Monitor {
             let nextActive = scanned.filter(\.state.isActive).sorted { $0.since < $1.since }
             let nextDone = Array(scanned.filter { !$0.state.isActive }.sorted { $0.since > $1.since }.prefix(6))
             // The threads that keep the Mac awake in agent lid mode. A Claude Code session counts as waiting when its transcript is quiet for 30 seconds, which a long build or test run also does, so it counts here. It stops counting after 30 quiet minutes.
-            // A T3 Code thread waiting on a background command has that command still running, so it counts too.
+            // A T3 Code thread waiting on a background command or a subagent has that work still running, so it counts too.
             let nextKeeping = scanned.filter { $0.state == .working || ($0.state == .waiting && ($0.source == .claudeCode || $0.pending == .tool)) }
             if nextActive != active { active = nextActive }
             if nextDone != done { done = nextDone }

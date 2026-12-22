@@ -351,7 +351,7 @@ struct SleepReasons: View {
                 case (0, _): "\(waiting) \(waiting == 1 ? "agent" : "agents") waiting"
                 default: "\(working) working, \(waiting) waiting"
                 }
-                list.append(Reason(symbol: "sparkles", text: text, help: "Lid closed while agents work is on." + lidHelp + " A quiet Claude Code session counts for up to 30 minutes, since a long build looks the same. A T3 Code thread waiting on a background command counts too.", lid: true))
+                list.append(Reason(symbol: "sparkles", text: text, help: "Lid closed while agents work is on." + lidHelp + " A quiet Claude Code session counts for up to 30 minutes, since a long build looks the same. A T3 Code thread waiting on a background command or a subagent counts too.", lid: true))
             } else {
                 let left = max(Int(keeper.lastWork.addingTimeInterval(Keeper.agentGrace).timeIntervalSince(now).rounded(.up)), 0)
                 list.append(Reason(symbol: "hourglass", text: "Last agent finished", detail: "\(left / 60):" + String(format: "%02d", left % 60), help: "Agents pause between steps, so sleep stays off for 2 minutes after the last one stops." + lidHelp, lid: true))

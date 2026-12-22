@@ -74,7 +74,7 @@ enum ThreadScanner {
     private static let stepCache = ParseCache<Int?>()
     private static let museProgress = ParseCache<MuseProgress>()
     private static let providerCache = ParseCache<[String: (name: String, driver: String)]>()
-    private static let t3RowsCache = StampCache<[[String?]]>()
+    private static let t3RowsCache = StampCache<(threads: [[String?]], subagents: [[String?]])>()
     private static let t3VibeIdsCache = StampCache<String>()
     private static let codexRowsCache = StampCache<[[String?]]>()
     private static let antigravitySummariesCache = StampCache<[String: [String?]]>()
@@ -103,25 +103,42 @@ enum ThreadScanner {
                    json_each(CASE WHEN json_valid(pt.payload_json) AND json_type(pt.payload_json, '$.pendingBackgroundTasks') = 'array'
                              THEN pt.payload_json END, '$.pendingBackgroundTasks') b
                  WHERE pt.provider_thread_id = r.provider_thread_id
-                   AND CASE WHEN b.type = 'object' THEN json_extract(b.value, '$.awaited') END = 1)
+                   AND CASE WHEN b.type = 'object' THEN json_extract(b.value, '$.awaited') END = 1),
+          EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents s
+                 WHERE s.thread_id = r.thread_id AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1)
         FROM latest l
         JOIN orchestration_v2_projection_runs r ON r.thread_id = l.thread_id AND r.ordinal = l.ordinal
         JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
         LEFT JOIN projection_projects p ON p.project_id = t.project_id
         WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
-          AND (r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') OR r.completed_at > ?)
+          AND (r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') OR r.completed_at > ?1)
+        """
+        // The subagents a provider runs itself, such as Claude Code's, have no runs of their own. One that T3 Code delegated is a thread with runs, which the query above finds.
+        let subagentSQL = """
+        SELECT s.subagent_id, CASE WHEN json_valid(s.payload_json) THEN json_extract(s.payload_json, '$.title') END, s.status, s.started_at, p.workspace_root, COALESCE(s.provider_instance_id, s.provider)
+        FROM orchestration_v2_projection_subagents s
+        JOIN orchestration_v2_projection_threads t ON t.thread_id = s.thread_id
+        LEFT JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE s.origin = 'provider_native' AND s.status IN ('pending', 'running', 'waiting') AND s.updated_at > ?1
+          AND t.deleted_at IS NULL AND t.archived_at IS NULL
         """
         let path = home.appending(path: ".t3/userdata/statev2.sqlite").path
         let stamp = SQLiteReader.stamp(path)
         let rows: [[String?]]
+        let subagentRows: [[String?]]
         if let stamp, let cached = t3RowsCache.get(stamp) {
-            rows = cached
+            (rows, subagentRows) = cached
         } else {
             guard let fresh = SQLiteReader.rows(path, sql, [isoString(cutoff)]) else { return nil }
-            if let stamp { t3RowsCache.set(stamp, fresh) }
-            rows = fresh
+            // A T3 Code version without this table still shows its threads.
+            let freshSubagents = SQLiteReader.rows(path, subagentSQL, [isoString(cutoff)]) ?? []
+            if let stamp { t3RowsCache.set(stamp, (fresh, freshSubagents)) }
+            (rows, subagentRows) = (fresh, freshSubagents)
         }
         let providers = t3ProviderNames()
+        func provider(_ instance: String) -> (name: String, driver: String) {
+            providers[instance] ?? (name: t3DriverName(instance), driver: instance)
+        }
         var latest: [String: (ordinal: Int, thread: AgentThread)] = [:]
         for row in rows {
             guard let id = row[0], let status = row[2], let started = row[3].flatMap(parseDate) else { continue }
@@ -138,14 +155,20 @@ enum ThreadScanner {
             // Past two hours, Claude Code has stopped the command.
             let ended = row[4].flatMap(parseDate) ?? started
             let waitsOnCommand = state == .done && row[9] == "1" && Date().timeIntervalSince(ended) < 2 * 3600
-            if waitsOnCommand { state = .waiting }
+            // It waits the same way on subagents that are still running, which wake it when they finish.
+            let waitsOnWork = waitsOnCommand || (state == .done && row[10] == "1")
+            if waitsOnWork { state = .waiting }
             if !state.isActive, ended <= cutoff { continue }
-            let since = state.isActive && !waitsOnCommand ? started : ended
-            let instance = row[8] ?? ""
-            let provider = providers[instance] ?? (name: t3DriverName(instance), driver: instance)
-            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver, pending: waitsOnCommand ? .tool : .none))
+            let since = state.isActive && !waitsOnWork ? started : ended
+            let provider = provider(row[8] ?? "")
+            latest[id] = (ordinal, AgentThread(id: "t3:" + id, title: row[1] ?? "Thread", source: .t3, state: state, since: since, project: ProjectRoot.of(row[7]), provider: provider.name, driver: provider.driver, pending: waitsOnWork ? .tool : .none))
         }
-        return latest.values.map(\.thread)
+        let subagents = subagentRows.compactMap { row -> AgentThread? in
+            guard let id = row[0], let started = row[3].flatMap(parseDate) else { return nil }
+            let provider = provider(row[5] ?? "")
+            return AgentThread(id: "t3:" + id, title: row[1] ?? "Subagent", source: .t3, state: row[2] == "waiting" ? .waiting : .working, since: started, project: ProjectRoot.of(row[4]), provider: provider.name, driver: provider.driver)
+        }
+        return latest.values.map(\.thread) + subagents
     }
 
     // T3 Code names each provider instance in its settings; an instance without a name shows its driver's name, as T3 Code does.
@@ -256,6 +279,13 @@ enum ThreadScanner {
                     var thread = parsed
                     if thread.state.isActive { thread = settle(thread, modified: modified) }
                     let isOpen = running?.contains(file.deletingPathExtension().lastPathComponent) ?? true
+                    let subagents = isOpen ? claudeSubagents(of: thread, file) : []
+                    // A session whose subagents still run is not over: they work inside its turn, which writes nothing meanwhile, or in the background, and wake it when they finish.
+                    if !subagents.isEmpty, !thread.state.isActive {
+                        thread = parsed.with(state: parsed.pending == .tool ? .working : .waiting, since: parsed.since)
+                        thread.pending = .tool
+                    }
+                    threads += subagents
                     // A session that was quit in the middle of a turn leaves a transcript that looks like it is still going.
                     if thread.state.isActive, !isOpen, Date().timeIntervalSince(modified) >= 30 {
                         thread = thread.with(state: .stopped, since: modified)
@@ -265,6 +295,29 @@ enum ThreadScanner {
             }
         }
         return threads
+    }
+
+    // Claude Code writes each subagent's conversation to <session>/subagents/agent-<id>.jsonl, with its task and whether it finished in agent-<id>.meta.json beside it.
+    private static func claudeSubagents(of parent: AgentThread, _ session: URL) -> [AgentThread] {
+        let folder = session.deletingPathExtension().appending(path: "subagents")
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .creationDateKey]
+        guard let files = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: Array(keys)) else { return [] }
+        return files.compactMap { entry in
+            guard let file = entry as? URL, file.pathExtension == "jsonl", file.lastPathComponent.hasPrefix("agent-"),
+                  let values = try? file.resourceValues(forKeys: keys), let modified = values.contentModificationDate,
+                  Date().timeIntervalSince(modified) < staleAfter else { return nil }
+            let metaPath = file.deletingPathExtension().path + ".meta.json"
+            let meta = FileManager.default.contents(atPath: metaPath).flatMap(json) ?? [:]
+            // A finished subagent can be sent another message, and then its conversation is newer than the note that it finished.
+            let ended = meta["finished"] as? Bool == true || meta["stoppedByUser"] as? Bool == true
+            if ended, let noted = modificationDate(metaPath), noted.addingTimeInterval(5) >= modified { return nil }
+            let cached = cache.get(file.path, modified)
+            let parsed = cached ?? claudeSession(file, modified: modified)
+            if cached == nil { cache.set(file.path, modified, parsed) }
+            guard let parsed, parsed.state.isActive else { return nil }
+            return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: meta["description"] as? String ?? "Subagent", source: .claudeCode,
+                               state: .working, since: values.creationDate ?? parsed.since, project: parent.project)
+        }
     }
 
     // Claude Code keeps sessions/<pid>.json for each session that is open. An older version keeps no such folder, and then nothing is known.
