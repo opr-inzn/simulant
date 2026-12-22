@@ -243,6 +243,7 @@ enum ThreadScanner {
         var threads: [AgentThread] = []
         for config in configs {
             let projects = home.appending(path: config).appending(path: "projects")
+            let running = runningClaudeSessions(home.appending(path: config).appending(path: "sessions"))
             for project in (try? fm.contentsOfDirectory(at: projects, includingPropertiesForKeys: nil)) ?? [] {
                 let files = (try? fm.contentsOfDirectory(at: project, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
                 for file in files where file.pathExtension == "jsonl" {
@@ -251,13 +252,30 @@ enum ThreadScanner {
                     let cached = cache.get(file.path, modified)
                     let parsed = cached ?? claudeSession(file, modified: modified)
                     if cached == nil { cache.set(file.path, modified, parsed) }
-                    guard var thread = parsed else { continue }
+                    guard let parsed else { continue }
+                    var thread = parsed
                     if thread.state.isActive { thread = settle(thread, modified: modified) }
+                    let isOpen = running?.contains(file.deletingPathExtension().lastPathComponent) ?? true
+                    // A session that was quit in the middle of a turn leaves a transcript that looks like it is still going.
+                    if thread.state.isActive, !isOpen, Date().timeIntervalSince(modified) >= 30 {
+                        thread = thread.with(state: .stopped, since: modified)
+                    }
                     threads.append(thread)
                 }
             }
         }
         return threads
+    }
+
+    // Claude Code keeps sessions/<pid>.json for each session that is open. An older version keeps no such folder, and then nothing is known.
+    private static func runningClaudeSessions(_ folder: URL) -> Set<String>? {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return nil }
+        return Set(files.compactMap { file in
+            // A session that crashed leaves its file behind.
+            guard file.pathExtension == "json", let pid = pid_t(file.deletingPathExtension().lastPathComponent), kill(pid, 0) == 0 || errno == EPERM,
+                  let data = try? Data(contentsOf: file) else { return nil }
+            return json(data)?["sessionId"] as? String
+        })
     }
 
     // The Claude app archives a session by writing <session>/archived.json next to its transcript. An archived session is not running.
@@ -288,11 +306,15 @@ enum ThreadScanner {
 
     private static let questionTools: Set<String> = ["AskUserQuestion", "ExitPlanMode"]
 
+    private static let localPrefixes = ["<command-name>", "<local-command-", "<bash-input>", "<bash-stdout>", "<bash-stderr>"]
+
     private static func claudeSession(_ file: URL, modified: Date) -> AgentThread? {
         var title: String?
         var lastPrompt: String?
         var promptTime: Date?
         var endedTurn = false
+        var interrupted = false
+        var sawTurn = false
         var cwd: String?
         var tools: [String: String] = [:]
         for line in tailLineData(file.path) {
@@ -311,10 +333,21 @@ enum ThreadScanner {
                 for block in blocks where block["type"] as? String == "tool_result" {
                     if let id = block["tool_use_id"] as? String { tools[id] = nil }
                 }
-                let isPrompt = content is String || blocks.contains { $0["type"] as? String == "text" }
-                if isPrompt {
+                let text = content as? String ?? blocks.first { $0["type"] as? String == "text" }?["text"] as? String
+                if let text {
+                    if text.hasPrefix("[Request interrupted by user") {
+                        interrupted = true
+                        tools = [:]
+                        continue
+                    }
+                    // Claude Code's own notes and commands it runs itself, such as /login, are written as user messages but start no turn.
+                    // The summary that /compact writes starts none either, and when a turn is running it goes on.
+                    let isNote = object["isMeta"] as? Bool == true && (text.hasPrefix("<system-reminder>") || text.hasPrefix("[Image: "))
+                    if isNote || object["isCompactSummary"] as? Bool == true || localPrefixes.contains(where: text.hasPrefix) { continue }
                     promptTime = (object["timestamp"] as? String).flatMap(parseDate)
                     endedTurn = false
+                    interrupted = false
+                    sawTurn = true
                     tools = [:]
                 }
             case "assistant":
@@ -323,11 +356,16 @@ enum ThreadScanner {
                     if let id = block["id"] as? String { tools[id] = block["name"] as? String ?? "" }
                 }
                 endedTurn = message?["stop_reason"] as? String == "end_turn"
+                // A turn that fails, such as at a usage limit, ends with the error and no end_turn.
+                interrupted = object["isApiErrorMessage"] as? Bool == true
+                sawTurn = true
             default: break
             }
         }
+        // A session where nothing was asked, such as one opened only for /login, is not a thread.
+        guard sawTurn else { return nil }
         let pending: PendingTool = tools.isEmpty ? .none : tools.values.contains(where: questionTools.contains) ? .question : .tool
-        let state = claudeState(endedTurn: endedTurn, pending: pending, modified: modified)
+        let state = interrupted ? .stopped : claudeState(endedTurn: endedTurn, pending: pending, modified: modified)
         let name = title ?? lastPrompt.map(firstLine) ?? "Claude Code session"
         return AgentThread(id: "claude:" + file.deletingPathExtension().lastPathComponent, title: name, source: .claudeCode, state: state, since: state.isActive ? (promptTime ?? modified) : modified, project: ProjectRoot.of(cwd), pending: pending)
     }
