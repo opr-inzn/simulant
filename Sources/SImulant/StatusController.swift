@@ -5,6 +5,8 @@ import SwiftUI
 @MainActor @Observable
 final class PanelState {
     var isShown = false
+    // The space between the menu bar and the bottom of the screen.
+    var maxHeight = CGFloat.infinity
 }
 
 @MainActor
@@ -46,11 +48,11 @@ final class StatusController: NSObject {
 
     private func updateButton() {
         withObservationTracking {
-            if let warning = keeper.sleepLeftOff ? "exclamationmark.triangle" : monitor.isPaused ? "thermometer.high" : nil {
-                item.button?.image = NSImage(systemSymbolName: warning, accessibilityDescription: "SImulant")?
+            if keeper.sleepLeftOff {
+                item.button?.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "SImulant")?
                     .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .regular, scale: .large))
             } else {
-                item.button?.image = MenuBarIcon.image
+                item.button?.image = monitor.isPaused ? MenuBarIcon.warning : MenuBarIcon.image
             }
             let count = monitor.active.count
             item.button?.title = count > 0 ? " \(count)" : ""
@@ -124,6 +126,7 @@ final class StatusController: NSObject {
         top = min(buttonFrame.minY, screen.visibleFrame.maxY) - Self.gap
         left = min(max(buttonFrame.midX - Self.width / 2, screen.visibleFrame.minX + 8), screen.visibleFrame.maxX - Self.width - 8)
         bottomLimit = screen.visibleFrame.minY + 8
+        panelState.maxHeight = top - bottomLimit
         isOpen = true
         keeper.isPanelOpen = true
         keeper.refresh()
@@ -183,8 +186,17 @@ final class KeyPanel: NSPanel {
 }
 
 enum MenuBarIcon {
-    static let image: NSImage = {
-        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { rect in
+    static let image = make(warns: false)
+    // The same icon with a small warning sign, while agents are paused for heat.
+    static let warning = make(warns: true)
+
+    private static func make(warns: Bool) -> NSImage {
+        let image = NSImage(size: NSSize(width: warns ? 21 : 18, height: 18), flipped: false) { _ in
+            let rect = NSRect(x: 0, y: 0, width: 18, height: 18)
+            // In a layer of its own, so the warning sign cuts its gap out of the icon only.
+            let context = NSGraphicsContext.current?.cgContext
+            context?.beginTransparencyLayer(auxiliaryInfo: nil)
+            defer { context?.endTransparencyLayer() }
             // Same proportions as the app icon: long arms, small rings, every hole the same size.
             let reach = 7.0, ringRadius = 1.3, ringWidth = 1.0, hubHalf = 1.9, hole = ringRadius - ringWidth / 2
             let center = CGPoint(x: rect.midX, y: rect.midY + 0.64)
@@ -207,10 +219,37 @@ enum MenuBarIcon {
             hub.append(NSBezierPath(ovalIn: NSRect(x: center.x - hole, y: center.y - hole, width: hole * 2, height: hole * 2)))
             hub.windingRule = .evenOdd
             hub.fill()
+            if warns { drawWarning() }
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "SImulant"
+        image.accessibilityDescription = warns ? "SImulant, agents paused for heat" : "SImulant"
         return image
-    }()
+    }
+
+    private static func drawWarning() {
+        let triangle = NSBezierPath()
+        triangle.move(to: CGPoint(x: 11.2, y: 1.4))
+        triangle.line(to: CGPoint(x: 19.8, y: 1.4))
+        triangle.line(to: CGPoint(x: 15.5, y: 8.8))
+        triangle.close()
+        triangle.lineJoinStyle = .round
+        func cut(_ draw: () -> Void) {
+            NSGraphicsContext.current?.compositingOperation = .clear
+            draw()
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+        }
+        cut {
+            triangle.lineWidth = 4
+            triangle.stroke()
+            triangle.fill()
+        }
+        triangle.lineWidth = 1.6
+        triangle.stroke()
+        triangle.fill()
+        cut {
+            NSBezierPath(roundedRect: NSRect(x: 14.9, y: 3.7, width: 1.2, height: 3.5), xRadius: 0.6, yRadius: 0.6).fill()
+            NSBezierPath(ovalIn: NSRect(x: 14.8, y: 1.6, width: 1.4, height: 1.4)).fill()
+        }
+    }
 }

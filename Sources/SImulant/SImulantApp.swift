@@ -52,13 +52,13 @@ struct Panel: View {
 
     var body: some View {
         // The window stops at the bottom of the screen, so a panel taller than that, as with the wake link open, scrolls.
-        // A ScrollView still asks for its content's full height, so the window sizes as before.
+        // A ScrollView asks for its content's full height, so the height is capped here too. Otherwise SwiftUI stretches the window past the screen, with a gap above the content.
         ScrollView {
             content
         }
         .scrollBounceBehavior(.basedOnSize)
         // Keeps the content at the top while the window catches up with a new height. Centered, it jumped when a section folded.
-        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        .frame(minHeight: 0, maxHeight: state.maxHeight, alignment: .top)
         .environment(\.panelIsShown, state.isShown)
         .onChange(of: state.isShown) { _, shown in
             keeper.isPanelOpen = shown
@@ -215,7 +215,7 @@ struct Panel: View {
                 note(wakeLinkNote)
             }
             SwitchRow("Reconnect Wi-Fi when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
-            SwitchRow("Pause agents when hot", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
+            SwitchRow("Pause agents when hot, lid closed", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
             if monitor.pausesWhenHot {
                 HStack(spacing: 4) {
                     Text("Pause when battery reaches")
@@ -243,10 +243,10 @@ struct Panel: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                 }
-                .help("Agents pause when macOS says the Mac is hot, or when the battery reaches this temperature.")
+                .help("With the lid closed, agents pause when macOS says the Mac is hot, or when the battery reaches this temperature. With the lid open they keep working.")
             }
             if monitor.isPaused {
-                note("\(monitor.pausedCount) programs are paused. They start again after 2 minutes of cool.")
+                note("\(monitor.pausedCount) programs are paused. They start again after 2 minutes of cool, or when you open the lid.")
             }
             if updater.isEnabled {
                 SwitchRow("Check for updates", isOn: Binding(get: { updater.checksAutomatically }, set: { updater.setChecksAutomatically($0) }))
@@ -361,7 +361,7 @@ struct SleepReasons: View {
             let working = agents.filter { $0.state == .working }.count
             let waiting = agents.count - working
             if monitor.isPaused {
-                list.append(Reason(symbol: "thermometer.medium", text: "Agents paused for heat", help: "They start again after 2 minutes of cool." + lidHelp, lid: true))
+                list.append(Reason(symbol: "thermometer.medium", text: "Agents paused for heat", help: "They start again after 2 minutes of cool, or when you open the lid." + lidHelp, lid: true))
             } else if !agents.isEmpty {
                 let text = switch (working, waiting) {
                 case (_, 0): "\(working) \(working == 1 ? "agent" : "agents") working"

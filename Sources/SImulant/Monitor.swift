@@ -75,7 +75,12 @@ final class Monitor {
 
     // MARK: Heat
 
+    // Only with the lid closed, as in a bag. With the lid open the Mac cools itself and its user can see to it, so agents keep working.
     private func checkHeat() {
+        guard Keeper.lidIsClosed() else {
+            if isPaused { resume(reason: nil) }
+            return
+        }
         let battery = batteryC ?? 0
         let tooHot = thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue || battery >= Double(batteryLimit)
         if pausesWhenHot, tooHot {

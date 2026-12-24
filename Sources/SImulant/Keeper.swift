@@ -720,7 +720,12 @@ final class Keeper {
 
     // The lid is closed and that would put the Mac to sleep. With an external display on power, a closed lid does not, so the Mac is in use.
     nonisolated private static func closedLidSleeps() -> Bool {
-        rootDomainFlag("AppleClamshellState") && rootDomainFlag("AppleClamshellCausesSleep")
+        lidIsClosed() && rootDomainFlag("AppleClamshellCausesSleep")
+    }
+
+    // False on a Mac without a lid.
+    nonisolated static func lidIsClosed() -> Bool {
+        rootDomainFlag("AppleClamshellState")
     }
 
     // What pmset -g shows as SleepDisabled, read without starting pmset.
