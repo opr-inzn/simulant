@@ -4,6 +4,13 @@ SImulant is a macOS menu bar app for coding agents: Claude Code, Codex, T3 Code,
 
 Requires macOS 26 or later on Apple silicon.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/panel-dark.png">
+    <img src="docs/panel-light.png" width="340" alt="The SImulant panel with three agents working, two finished threads, and the settings">
+  </picture>
+</p>
+
 ## What it does
 
 - **Active and recent threads.** See which agent threads are working, waiting, or recently finished, along with their project and provider. The menu bar icon shows how many are active. Threads come from the Claude Code, Codex, Antigravity, Muse Code, and Mistral Vibe CLIs, the Codex app, and T3 Code with any provider it runs.
