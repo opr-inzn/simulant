@@ -46,9 +46,17 @@ struct AgentThread: Identifiable, Sendable, Equatable {
     var waitingSince: Date?
 
     // T3 Code runs a thread that has no project in its scratch folder and calls it No Project.
+    // The Codex app makes each such thread a folder of its own, such as ~/Documents/Codex/2026-12-24/new-chat.
     var projectName: String {
-        project == AgentThread.t3Scratch ? "No Project" : (project as NSString).lastPathComponent
+        project == AgentThread.t3Scratch || AgentThread.isCodexScratch(project) ? "No Project" : (project as NSString).lastPathComponent
     }
+
+    static func isCodexScratch(_ path: String) -> Bool {
+        guard path.hasPrefix(codexScratch) else { return false }
+        return path.dropFirst(codexScratch.count).wholeMatch(of: /\d{4}-\d{2}-\d{2}\/[^\/]+\/?/) != nil
+    }
+
+    private static let codexScratch = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Documents/Codex").standardizedFileURL.path + "/"
 
     static let t3Scratch = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".t3/scratch").standardizedFileURL.path
 
