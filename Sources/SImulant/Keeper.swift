@@ -71,6 +71,11 @@ final class Keeper {
         for key in ["wakeTopic", "alertTopic"] where Self.topic(key) == nil {
             UserDefaults.standard.set(Self.newTopic(), forKey: key)
         }
+        // SImulant ended in the middle of a reset. Unless the installed helper still has the old topic, the new one counts, so a link that was given up never comes back.
+        if let new = Self.topic("pendingWakeTopic"), !Self.helperKnows(Self.wakeTopic) {
+            UserDefaults.standard.set(new, forKey: "wakeTopic")
+            UserDefaults.standard.removeObject(forKey: "pendingWakeTopic")
+        }
         wakeLink = Self.wakeTopic.flatMap(Self.link)
         // Quitting removes the remote wake file, so the setting is saved apart from it and makes the file again here.
         if let saved = UserDefaults.standard.object(forKey: "wakesRemotely") as? Bool {
@@ -301,25 +306,38 @@ final class Keeper {
     }
 
     // Replaces the wake link, for when someone else got hold of it. The helper only knows its topics from a file root wrote, so this asks for the password.
-    // The new topic is saved only once the helper uses it, so after a cancelled password dialog the old link still works and is still the one shown.
+    // After a cancelled password dialog the old link still works and is still the one shown. Once the helper's files changed, the old link is gone for good, even if the helper did not start.
     func resetWakeLink() {
         guard !isAsking, wakesRemotely else { return }
         wakeLinkNote = nil
         isAsking = true
         let topic = Self.newTopic()
+        // Saved before root changes anything, so the next launch can finish a reset that SImulant did not live to see the end of.
+        UserDefaults.standard.set(topic, forKey: "pendingWakeTopic")
         Task {
             let installed = await Task.detached {
-                Self.installHelper(wake: topic, prompt: "SImulant needs your password to replace the wake link. The old link and the shortcut made from it stop working.")
+                Self.installHelper(wake: topic, isReset: true, prompt: "SImulant needs your password to replace the wake link. The old link and the shortcut made from it stop working.")
             }.value
-            if installed {
+            if !installed, Self.helperKnows(Self.wakeTopic) {
+                wakeLinkNote = "The link was not reset."
+            } else {
                 UserDefaults.standard.set(topic, forKey: "wakeTopic")
                 wakeLink = Self.link(topic)
-            } else {
-                wakeLinkNote = "The link was not reset."
-                // An install that failed halfway leaves a helper that does not match, so the switch goes off and turning it on installs the helper again.
-                wakesRemotely = Self.helperIsInstalled()
+                if !installed { helperDidNotStart() }
             }
+            UserDefaults.standard.removeObject(forKey: "pendingWakeTopic")
             isAsking = false
+            updateLid()
+        }
+    }
+
+    // Everything that needs the helper goes off, and turning it on again installs the helper again.
+    private func helperDidNotStart() {
+        setWakesRemotely(false)
+        wakeLinkNote = "The old link is gone, but the helper did not start. Turn on Wake from iPhone to try again."
+        if lidForAgents {
+            saveLidForAgents(false)
+            lidNote = "Lid mode could not start."
         }
     }
 
@@ -509,8 +527,8 @@ final class Keeper {
         since=""
         [ -e "$request" ] && read -r _ since _ < "$request"
         case "$since" in ""|*[!A-Za-z0-9]*) since=$((now - 600));; esac
-        out=$(printf 'url = "https://ntfy.sh/%s/json?poll=1&since=%s"\\n' "$topic" "$since" | /usr/bin/curl -fsS --max-time 8 -K - 2>/dev/null) || return 1
-        id=$(printf '%s\\n' "$out" | /usr/bin/grep '"event":"message"' | /usr/bin/tail -1 | /usr/bin/grep -Eo '"id":"[A-Za-z0-9]+"' | /usr/bin/head -1 | /usr/bin/cut -d'"' -f4)
+        out=$(printf 'url = "https://ntfy.sh/%s/json?poll=1&since=%s"\\n' "$topic" "$since" | /usr/bin/curl -fsS --max-time 8 --max-filesize 4194304 -K - 2>/dev/null) || return 1
+        id=$(printf '%s\\n' "$out" | /usr/bin/grep '"event":"message"' | /usr/bin/tail -1 | /usr/bin/grep -Eo '"id":"[A-Za-z0-9]{1,64}"' | /usr/bin/head -1 | /usr/bin/cut -d'"' -f4)
         [ -n "$id" ] || return 0
         echo "$(/bin/date +%s) $id" > "$request"
         log "wake link opened ($id)"
@@ -601,11 +619,18 @@ final class Keeper {
             && FileManager.default.contents(atPath: helperPlistPath) == helperPlist(wake: wake)
     }
 
+    // Whether the installed helper was set up with this wake topic, going by the hash in its plist.
+    nonisolated private static func helperKnows(_ wake: String?) -> Bool {
+        guard let plist = FileManager.default.contents(atPath: helperPlistPath) else { return false }
+        return plist.range(of: Data(topicsStamp(wake: wake).utf8)) != nil
+    }
+
     // Everything goes through the one command that runs as root, so nothing passes through a folder another process could change while the password dialog is open.
     // The script and plist are inside the command. The topics are not, since every user of the Mac can see a running command in ps:
     // root copies them from a file in the person's own folder, reading it as the person, so a link there cannot point root at another file.
     nonisolated private static func installHelper(
         wake: String? = wakeTopic,
+        isReset: Bool = false,
         prompt: String = "SImulant needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart."
     ) -> Bool {
         let staged = folder.appending(path: "topics")
@@ -613,12 +638,15 @@ final class Keeper {
         try? FileManager.default.removeItem(at: staged)
         guard FileManager.default.createFile(atPath: staged.path, contents: topicsFile(wake: wake), attributes: [.posixPermissions: 0o600]) else { return false }
         let helper = shellQuote(helperFolder)
-        // Writes next to the file and moves it into place, in folders only root can change.
-        func put(_ write: String, _ path: String, mode: String) -> String {
+        // Every file is written next to its place first, in folders only root can change, and they are all moved at the end, so a step that fails leaves the old helper as it was.
+        func write(_ write: String, _ path: String, mode: String) -> String {
             let new = shellQuote(path + ".new")
             return "/bin/rm -f \(new) && (umask 077; \(write) > \(new))"
-                + " && /usr/sbin/chown root:wheel \(new) && /bin/chmod \(mode) \(new) && /bin/mv -f \(new) \(shellQuote(path))"
+                + " && /usr/sbin/chown root:wheel \(new) && /bin/chmod \(mode) \(new)"
         }
+        func move(_ path: String) -> String { "/bin/mv -f \(shellQuote(path + ".new")) \(shellQuote(path))" }
+        // Another program of the person could swap the topics while the password dialog is open, so root only takes the ones this was started with.
+        let digest = SHA256.hash(data: topicsFile(wake: wake)).map { String(format: "%02x", $0) }.joined()
         // printf is built into sh, so the contents never show up in ps as the arguments of a program.
         func contents(_ data: Data) -> String { "printf %s \(data.base64EncodedString()) | /usr/bin/base64 -D" }
         let command = [
@@ -626,12 +654,19 @@ final class Keeper {
             "/usr/bin/install -d -o root -g wheel -m 755 \(helper)",
             "/usr/sbin/chown root:wheel \(helper)",
             "/bin/chmod 755 \(helper)",
-            put("/usr/bin/sudo -n -u '#\(getuid())' /bin/cat \(shellQuote(staged.path))", topicsPath, mode: "600"),
-            put(contents(Data(helperScript.utf8)), helperScriptPath, mode: "644"),
-            put(contents(helperPlist(wake: wake)), helperPlistPath, mode: "644"),
-            "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
+            "[ -f \(shellQuote(staged.path)) ]",
+            write("/usr/bin/sudo -n -u '#\(getuid())' /usr/bin/head -c 1024 \(shellQuote(staged.path))", topicsPath, mode: "600"),
+            "[ \"$(/sbin/sha256sum < \(shellQuote(topicsPath + ".new")) | /usr/bin/cut -c1-64)\" = \(digest) ]",
+            write(contents(Data(helperScript.utf8)), helperScriptPath, mode: "644"),
+            write(contents(helperPlist(wake: wake)), helperPlistPath, mode: "644"),
+            // The plist goes first, since its hash is how SImulant tells which topics the helper has.
+            move(helperPlistPath), move(topicsPath), move(helperScriptPath),
             // The old helper can take a moment to stop, and until then launchd refuses the new one.
-            "{ /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)) || { /bin/sleep 3; /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)); }; }",
+            "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; i=0; while [ $i -lt 20 ] && /bin/launchctl print system/\(helperLabel) >/dev/null 2>&1; do /bin/sleep 1; i=$((i + 1)); done; true; }",
+            // Whoever had the old link may have just used it. That wake ends with the link.
+            isReset ? "/bin/rm -f \(shellQuote(wakeRequestPath))" : "true",
+            // Without its plist a helper that did not start counts as not installed, instead of starting by itself after a restart.
+            "{ /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)) || { /bin/sleep 3; /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)); } || { /bin/rm -f \(shellQuote(helperPlistPath)); false; }; }",
         ].joined(separator: " && ")
         return runAsAdmin(command, prompt: prompt) && helperIsInstalled(wake: wake)
     }

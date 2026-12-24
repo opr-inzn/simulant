@@ -31,11 +31,11 @@ Quitting SImulant undoes what it set: paused agents continue, the Mac can sleep 
 
 While asleep, your Mac wakes briefly every 5 minutes and checks [ntfy.sh](https://ntfy.sh) for a wake request. Open your wake link on your iPhone, or run the "Wake Mac" shortcut from Siri, the Action Button, Control Centre, or the Lock Screen. On the next check, your Mac wakes up and stays awake for 10 minutes so an agent can start.
 
-**Treat your wake link like a password.** Anyone who has the link can wake your Mac and keep it awake for 10 minutes. Do not paste it into chat apps or notes that fetch link previews, because a preview opens the link and wakes the Mac.
+**Treat your wake link like a password.** Anyone who has the link can wake your Mac and keep it awake for 10 minutes, as often as they like until the battery reaches 20%. They cannot unlock it, run anything, or see your files. Do not paste it into chat apps or notes that fetch link previews, because a preview opens the link and wakes the Mac.
 
 If someone else gets your link, click **Reset Link…** next to it. The old link stops working, so scan the new one or add the shortcut again on your iPhone.
 
-To get an alert when your Mac wakes up, subscribe to the second topic shown under the wake link in the ntfy app. That topic only receives messages and cannot wake your Mac.
+To get an alert when your Mac wakes up, subscribe to the second topic shown under the wake link in the ntfy app. That topic cannot wake your Mac, but anyone who has it can read your alerts and send you fake ones. **Reset Link…** does not change it.
 
 ## The root helper
 

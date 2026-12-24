@@ -402,7 +402,8 @@ struct WakeLink: View {
     let isAsking: Bool
     let reset: () -> Void
     private let qrImage: NSImage?
-    @State private var shortcut: URL?
+    // The shortcut with the link it was made from, so one with an old link is never handed out.
+    @State private var signed: (link: URL, file: URL)?
     @State private var signing = false
     @State private var attempt = 0
 
@@ -469,6 +470,8 @@ struct WakeLink: View {
         }
     }
 
+    private var shortcut: URL? { signed?.link == link ? signed?.file : nil }
+
     // Signed as soon as the link shows, since signing takes a few seconds.
     private var shortcutRow: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -503,9 +506,10 @@ struct WakeLink: View {
         }
         .task(id: "\(link.absoluteString) \(attempt)") {
             signing = true
-            // After a reset, the menu must not hand out the shortcut with the old link.
-            shortcut = nil
-            shortcut = await WakeShortcut.signedFile(for: link)
+            let file = await WakeShortcut.signedFile(for: link)
+            // Signing goes on after a reset replaced the link, but its result no longer counts.
+            guard !Task.isCancelled else { return }
+            signed = file.map { (link, $0) }
             signing = false
         }
     }
