@@ -40,6 +40,10 @@ final class Keeper {
     private(set) var wakeLinkEnds: Date?
     // Other apps that ask macOS to skip idle sleep, for the panel.
     private(set) var otherHolders: [String] = []
+    // Opening it on the iPhone wakes the Mac.
+    private(set) var wakeLink: URL?
+    // Why the wake link is still the old one.
+    private(set) var wakeLinkNote: String?
     private var sleepsWhenFree = false
     // Wakes Keeper when the agent grace or a wake link ends, so the panel's countdown changes at 0:00 instead of at the next tick.
     @ObservationIgnored private var nextChange: Task<Void, Never>?
@@ -60,8 +64,9 @@ final class Keeper {
         // The topics are part of the helper's settings, so they are made before the helper is installed and turning on Wake from iPhone needs no password.
         // The alert topic is random too, not named after the wake topic, so the one the iPhone subscribes to cannot wake the Mac.
         for key in ["wakeTopic", "alertTopic"] where Self.topic(key) == nil {
-            UserDefaults.standard.set("simulant-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased(), forKey: key)
+            UserDefaults.standard.set(Self.newTopic(), forKey: key)
         }
+        wakeLink = Self.wakeTopic.flatMap(Self.link)
         let flag = Self.lidFlagText()
         let installed = Self.helperIsInstalled()
         if let saved = UserDefaults.standard.object(forKey: "lidForAgents") as? Bool {
@@ -250,6 +255,7 @@ final class Keeper {
 
     // The sleeping Mac wakes every 5 minutes and asks ntfy.sh whether the wake link was opened. If it was, the helper keeps the Mac awake for 10 minutes so an agent can start. After that the lid mode decides again.
     func setWakesRemotely(_ on: Bool) {
+        wakeLinkNote = nil
         guard on else {
             try? FileManager.default.removeItem(at: Self.remoteFlag)
             wakesRemotely = false
@@ -267,8 +273,36 @@ final class Keeper {
         }
     }
 
-    var wakeLink: URL? {
-        Self.wakeTopic.flatMap { URL(string: "https://ntfy.sh/\($0)/trigger") }
+    // Replaces the wake link, for when someone else got hold of it. The helper only knows its topics from a file root wrote, so this asks for the password.
+    // The new topic is saved only once the helper uses it, so after a cancelled password dialog the old link still works and is still the one shown.
+    func resetWakeLink() {
+        guard !isAsking, wakesRemotely else { return }
+        wakeLinkNote = nil
+        isAsking = true
+        let topic = Self.newTopic()
+        Task {
+            let installed = await Task.detached {
+                Self.installHelper(wake: topic, prompt: "SImulant needs your password to replace the wake link. The old link and the shortcut made from it stop working.")
+            }.value
+            if installed {
+                UserDefaults.standard.set(topic, forKey: "wakeTopic")
+                wakeLink = Self.link(topic)
+            } else {
+                wakeLinkNote = "The link was not reset."
+                // An install that failed halfway leaves a helper that does not match, so the switch goes off and turning it on installs the helper again.
+                wakesRemotely = Self.helperIsInstalled()
+            }
+            isAsking = false
+        }
+    }
+
+    nonisolated private static func link(_ topic: String) -> URL? {
+        URL(string: "https://ntfy.sh/\(topic)/trigger")
+    }
+
+    // 122 random bits, so nobody can guess it.
+    nonisolated private static func newTopic() -> String {
+        "simulant-" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     }
 
     // The helper posts "Mac is awake" here after the wake link woke the Mac. The iPhone gets it by subscribing to this topic in the ntfy app.
@@ -349,8 +383,8 @@ final class Keeper {
         return value
     }
 
-    nonisolated private static func topicsFile() -> Data {
-        Data([wakeTopic, topic("alertTopic")].map { ($0 ?? "") + "\n" }.joined().utf8)
+    nonisolated private static func topicsFile(wake: String?) -> Data {
+        Data([wake, topic("alertTopic")].map { ($0 ?? "") + "\n" }.joined().utf8)
     }
 
     // The helper keeps the Mac awake for 10 minutes after it saw the wake link opened, the same test as its requested(), unless the battery is low. nil when it does not.
@@ -520,10 +554,10 @@ final class Keeper {
 
     """
 
-    nonisolated private static func helperPlist() -> Data {
+    nonisolated private static func helperPlist(wake: String?) -> Data {
         let plist: [String: Any] = [
             "Label": helperLabel,
-            "ProgramArguments": ["/bin/bash", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), remoteFlag.path, topicsStamp()],
+            "ProgramArguments": ["/bin/bash", helperScriptPath, lidFlag.path, String(getuid()), String(lowBattery), remoteFlag.path, topicsStamp(wake: wake)],
             "RunAtLoad": true,
             "KeepAlive": true,
         ]
@@ -531,23 +565,26 @@ final class Keeper {
     }
 
     // SImulant cannot read the topics file, so the plist carries a hash of it: new topics make the plist differ, and the helper is installed again.
-    nonisolated private static func topicsStamp() -> String {
-        "topics-" + SHA256.hash(data: topicsFile()).prefix(8).map { String(format: "%02x", $0) }.joined()
+    nonisolated private static func topicsStamp(wake: String?) -> String {
+        "topics-" + SHA256.hash(data: topicsFile(wake: wake)).prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
-    nonisolated private static func helperIsInstalled() -> Bool {
+    nonisolated private static func helperIsInstalled(wake: String? = wakeTopic) -> Bool {
         FileManager.default.contents(atPath: helperScriptPath) == Data(helperScript.utf8)
-            && FileManager.default.contents(atPath: helperPlistPath) == helperPlist()
+            && FileManager.default.contents(atPath: helperPlistPath) == helperPlist(wake: wake)
     }
 
     // Everything goes through the one command that runs as root, so nothing passes through a folder another process could change while the password dialog is open.
     // The script and plist are inside the command. The topics are not, since every user of the Mac can see a running command in ps:
     // root copies them from a file in the person's own folder, reading it as the person, so a link there cannot point root at another file.
-    nonisolated private static func installHelper() -> Bool {
+    nonisolated private static func installHelper(
+        wake: String? = wakeTopic,
+        prompt: String = "SImulant needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart."
+    ) -> Bool {
         let staged = folder.appending(path: "topics")
         defer { try? FileManager.default.removeItem(at: staged) }
         try? FileManager.default.removeItem(at: staged)
-        guard FileManager.default.createFile(atPath: staged.path, contents: topicsFile(), attributes: [.posixPermissions: 0o600]) else { return false }
+        guard FileManager.default.createFile(atPath: staged.path, contents: topicsFile(wake: wake), attributes: [.posixPermissions: 0o600]) else { return false }
         let helper = shellQuote(helperFolder)
         // Writes next to the file and moves it into place, in folders only root can change.
         func put(_ write: String, _ path: String, mode: String) -> String {
@@ -564,12 +601,12 @@ final class Keeper {
             "/bin/chmod 755 \(helper)",
             put("/usr/bin/sudo -n -u '#\(getuid())' /bin/cat \(shellQuote(staged.path))", topicsPath, mode: "600"),
             put(contents(Data(helperScript.utf8)), helperScriptPath, mode: "644"),
-            put(contents(helperPlist()), helperPlistPath, mode: "644"),
+            put(contents(helperPlist(wake: wake)), helperPlistPath, mode: "644"),
             "{ /bin/launchctl bootout system/\(helperLabel) 2>/dev/null; /bin/sleep 1; true; }",
             // The old helper can take a moment to stop, and until then launchd refuses the new one.
             "{ /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)) || { /bin/sleep 3; /bin/launchctl bootstrap system \(shellQuote(helperPlistPath)); }; }",
         ].joined(separator: " && ")
-        return runAsAdmin(command, prompt: "SImulant needs your password to install its helper, which keeps the Mac awake with the lid closed and wakes it from your iPhone, also after a restart.") && helperIsInstalled()
+        return runAsAdmin(command, prompt: prompt) && helperIsInstalled(wake: wake)
     }
 
     // Lid guards from earlier versions of SImulant used one file each.

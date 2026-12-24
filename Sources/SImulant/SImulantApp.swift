@@ -195,7 +195,10 @@ struct Panel: View {
                     .disabled(keeper.isAsking)
             }
             if keeper.wakesRemotely, showsWakeLink, let link = keeper.wakeLink {
-                WakeLink(link: link, alertTopic: keeper.alertTopic)
+                WakeLink(link: link, alertTopic: keeper.alertTopic, isAsking: keeper.isAsking) { keeper.resetWakeLink() }
+            }
+            if let wakeLinkNote = keeper.wakeLinkNote {
+                note(wakeLinkNote)
             }
             SwitchRow("Reconnect Wi-Fi when it drops", isOn: Binding(get: { keeper.fixesWifi }, set: { keeper.fixesWifi = $0 }))
             SwitchRow("Pause agents when hot", isOn: Binding(get: { monitor.pausesWhenHot }, set: { monitor.pausesWhenHot = $0 }))
@@ -382,14 +385,18 @@ struct SleepReasons: View {
 struct WakeLink: View {
     let link: URL
     let alertTopic: String?
+    let isAsking: Bool
+    let reset: () -> Void
     private let qrImage: NSImage?
     @State private var shortcut: URL?
     @State private var signing = false
     @State private var attempt = 0
 
-    init(link: URL, alertTopic: String?) {
+    init(link: URL, alertTopic: String?, isAsking: Bool, reset: @escaping () -> Void) {
         self.link = link
         self.alertTopic = alertTopic
+        self.isAsking = isAsking
+        self.reset = reset
         self.qrImage = Self.qrCode(link.absoluteString)
     }
 
@@ -435,9 +442,14 @@ struct WakeLink: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("Copy Link") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(link.absoluteString, forType: .string)
+                HStack(spacing: 8) {
+                    Button("Copy Link") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(link.absoluteString, forType: .string)
+                    }
+                    Button("Reset Link…", action: reset)
+                        .disabled(isAsking)
+                        .help("Makes a new link, for when someone else has this one. The old link and its shortcut stop working. Asks for your password.")
                 }
             }
         }
@@ -477,6 +489,8 @@ struct WakeLink: View {
         }
         .task(id: "\(link.absoluteString) \(attempt)") {
             signing = true
+            // After a reset, the menu must not hand out the shortcut with the old link.
+            shortcut = nil
             shortcut = await WakeShortcut.signedFile(for: link)
             signing = false
         }

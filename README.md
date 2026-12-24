@@ -29,6 +29,8 @@ While asleep, your Mac wakes briefly every 5 minutes and checks [ntfy.sh](https:
 
 **Treat your wake link like a password.** Anyone who has the link can wake your Mac and keep it awake for 10 minutes. Do not paste it into chat apps or notes that fetch link previews, because a preview opens the link and wakes the Mac.
 
+If someone else gets your link, click **Reset Link…** next to it. The old link stops working, so scan the new one or add the shortcut again on your iPhone.
+
 To get an alert when your Mac wakes up, subscribe to the second topic shown under the wake link in the ntfy app. That topic only receives messages and cannot wake your Mac.
 
 ## The root helper
