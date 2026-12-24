@@ -68,9 +68,7 @@ final class Keeper {
         Self.removeOldGuardFiles()
         // The topics are part of the helper's settings, so they are made before the helper is installed and turning on Wake from iPhone needs no password.
         // The alert topic is random too, not named after the wake topic, so the one the iPhone subscribes to cannot wake the Mac.
-        for key in ["wakeTopic", "alertTopic"] where Self.topic(key) == nil {
-            UserDefaults.standard.set(Self.newTopic(), forKey: key)
-        }
+        let isAnotherMac = Self.makeTopics(machine: Self.machineID())
         // SImulant ended in the middle of a reset. Unless the installed helper still has the old topic, the new one counts, so a link that was given up never comes back.
         if let new = Self.topic("pendingWakeTopic"), !Self.helperKnows(Self.wakeTopic) {
             UserDefaults.standard.set(new, forKey: "wakeTopic")
@@ -122,6 +120,9 @@ final class Keeper {
             } else if FileManager.default.fileExists(atPath: Self.remoteFlag.path) {
                 setWakesRemotely(true)
             }
+        }
+        if isAnotherMac, UserDefaults.standard.bool(forKey: "wakesRemotely") {
+            wakeLinkNote = "This Mac has its own wake link now. Add its shortcut to your iPhone."
         }
 
         wifiMonitor.pathUpdateHandler = { [weak self] path in
@@ -200,6 +201,8 @@ final class Keeper {
                 // Saved off as well, or every launch asks for the password again.
                 self.saveLidForAgents(false)
                 self.lidNote = "Lid mode could not start."
+                // Its switch shows off too, so an older helper that is still there must not go on asking ntfy.sh, maybe for another Mac's link.
+                self.setWakesRemotely(false)
             }
             self.updateLid()
         }
@@ -339,6 +342,31 @@ final class Keeper {
             saveLidForAgents(false)
             lidNote = "Lid mode could not start."
         }
+    }
+
+    // Makes the topics that are missing. Settings copied from another Mac, by a migration, a backup or a disk image, get new ones, or both Macs would share one wake link. True for such a copy.
+    nonisolated private static func makeTopics(machine: String?) -> Bool {
+        let defaults = UserDefaults.standard
+        let madeOn = defaults.string(forKey: "topicsMadeOn")
+        let isCopy = machine != nil && madeOn != nil && machine != madeOn
+        if isCopy {
+            for key in ["wakeTopic", "alertTopic", "pendingWakeTopic"] { defaults.removeObject(forKey: key) }
+        }
+        for key in ["wakeTopic", "alertTopic"] where topic(key) == nil {
+            defaults.set(newTopic(), forKey: key)
+        }
+        // Topics from before this was saved stay and count as made on this Mac.
+        if let machine, machine != madeOn { defaults.set(machine, forKey: "topicsMadeOn") }
+        return isCopy
+    }
+
+    // A hash of the hardware UUID, which stays the same when macOS is installed again. nil when macOS does not tell.
+    nonisolated private static func machineID() -> String? {
+        let device = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
+        guard device != 0 else { return nil }
+        defer { IOObjectRelease(device) }
+        guard let id = IORegistryEntryCreateCFProperty(device, kIOPlatformUUIDKey as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String, !id.isEmpty else { return nil }
+        return SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     nonisolated private static func link(_ topic: String) -> URL? {
