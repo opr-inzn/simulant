@@ -23,6 +23,10 @@ Requires macOS 26 or later on Apple silicon.
 
 SImulant checks for updates every 6 hours, downloads new versions in the background, and shows **Update** in the top right corner of the panel when one is ready.
 
+## Quitting
+
+Quitting SImulant undoes what it set: paused agents continue, the Mac can sleep again, and Wake from iPhone stops until you open SImulant again. Paused agents also continue if SImulant crashes or is force quit.
+
 ## Wake from iPhone
 
 While asleep, your Mac wakes briefly every 5 minutes and checks [ntfy.sh](https://ntfy.sh) for a wake request. Open your wake link on your iPhone, or run the "Wake Mac" shortcut from Siri, the Action Button, Control Centre, or the Lock Screen. On the next check, your Mac wakes up and stays awake for 10 minutes so an agent can start.

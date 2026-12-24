@@ -72,6 +72,10 @@ final class Updater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate
         return true
     }
 
+    nonisolated func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        MainActor.assumeIsolated { Keeper.isRelaunching = true }
+    }
+
     // Gentle reminders: Sparkle leaves a scheduled update to the app unless it would get focus anyway.
     nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
 

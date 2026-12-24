@@ -6,11 +6,25 @@ import SwiftUI
 @MainActor
 enum SImulantApp {
     static func main() {
+        if PauseWatcher.runIfAsked() { return }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
-        withExtendedLifetime(delegate) { app.run() }
+        let signals = quitOnSignals()
+        withExtendedLifetime((delegate, signals)) { app.run() }
+    }
+
+    // kill, pkill and killall end a program without a word to it. They quit SImulant like its Quit button instead, so it undoes what it set.
+    private static func quitOnSignals() -> [any DispatchSourceSignal] {
+        [SIGTERM, SIGINT, SIGHUP].map { name in
+            // An empty handler and not SIG_IGN, which the programs SImulant starts would inherit.
+            signal(name) { _ in }
+            let source = DispatchSource.makeSignalSource(signal: name, queue: .main)
+            source.setEventHandler { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+            source.resume()
+            return source
+        }
     }
 }
 

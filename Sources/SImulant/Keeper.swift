@@ -5,6 +5,7 @@ import IOKit.ps
 import IOKit.pwr_mgt
 import Network
 import Observation
+import Synchronization
 
 @MainActor @Observable
 final class Keeper {
@@ -18,6 +19,10 @@ final class Keeper {
     private(set) var wifiOK = true
     private(set) var wakesRemotely = false
     @ObservationIgnored var isPanelOpen = false
+    // An update opens SImulant again right away, so quitting for it leaves lid mode and Wake from iPhone on.
+    static var isRelaunching = false
+    // The Wi-Fi device while a reconnect has it turned off.
+    nonisolated private static let wifiTurnedOff = Mutex<String?>(nil)
     var fixesWifi = UserDefaults.standard.object(forKey: "fixesWifi") as? Bool ?? true {
         didSet { UserDefaults.standard.set(fixesWifi, forKey: "fixesWifi") }
     }
@@ -67,6 +72,12 @@ final class Keeper {
             UserDefaults.standard.set(Self.newTopic(), forKey: key)
         }
         wakeLink = Self.wakeTopic.flatMap(Self.link)
+        // Quitting removes the remote wake file, so the setting is saved apart from it and makes the file again here.
+        if let saved = UserDefaults.standard.object(forKey: "wakesRemotely") as? Bool {
+            if saved { FileManager.default.createFile(atPath: Self.remoteFlag.path, contents: nil) }
+        } else {
+            UserDefaults.standard.set(FileManager.default.fileExists(atPath: Self.remoteFlag.path), forKey: "wakesRemotely")
+        }
         let flag = Self.lidFlagText()
         let installed = Self.helperIsInstalled()
         if let saved = UserDefaults.standard.object(forKey: "lidForAgents") as? Bool {
@@ -119,6 +130,9 @@ final class Keeper {
         }
         internetMonitor.start(queue: .main)
         watchAgents()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.undoAll() }
+        }
 
         Task { [weak self] in
             let names = await Task.detached { Self.otherAppsKeepingAwake() }.value
@@ -133,6 +147,16 @@ final class Keeper {
                 self.tick()
             }
         }
+    }
+
+    // Nothing SImulant set outlasts it. The settings are saved, so the next launch sets it all again.
+    // Without the files the helper lets the Mac sleep and stops waking it. macOS drops the Stay awake assertion itself.
+    private func undoAll() {
+        if let device = Self.wifiTurnedOff.withLock({ $0 }) {
+            run("/usr/sbin/networksetup", ["-setairportpower", device, "on"])
+        }
+        guard !Self.isRelaunching else { return }
+        for file in [Self.lidFlag, Self.remoteFlag] { try? FileManager.default.removeItem(at: file) }
     }
 
     func setAwake(_ on: Bool) {
@@ -258,6 +282,7 @@ final class Keeper {
         wakeLinkNote = nil
         guard on else {
             try? FileManager.default.removeItem(at: Self.remoteFlag)
+            UserDefaults.standard.set(false, forKey: "wakesRemotely")
             wakesRemotely = false
             return
         }
@@ -265,6 +290,8 @@ final class Keeper {
         guard FileManager.default.createFile(atPath: Self.remoteFlag.path, contents: nil) else { return }
         withHelper { [weak self] installed in
             guard let self else { return }
+            // Saved off as well, or every launch asks for the password again.
+            UserDefaults.standard.set(installed, forKey: "wakesRemotely")
             if installed {
                 self.wakesRemotely = true
             } else {
@@ -666,9 +693,11 @@ final class Keeper {
               ports[index + 1].hasPrefix("Device: ") else { return }
         let device = String(ports[index + 1].dropFirst("Device: ".count)).trimmingCharacters(in: .whitespaces)
         guard !device.isEmpty, run("/usr/sbin/networksetup", ["-getairportpower", device]).contains(": On") else { return }
+        wifiTurnedOff.withLock { $0 = device }
         run("/usr/sbin/networksetup", ["-setairportpower", device, "off"])
         try? await Task.sleep(for: .seconds(3))
         run("/usr/sbin/networksetup", ["-setairportpower", device, "on"])
+        wifiTurnedOff.withLock { $0 = nil }
     }
 
     nonisolated private static func shellQuote(_ s: String) -> String {

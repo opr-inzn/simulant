@@ -30,6 +30,7 @@ final class Monitor {
     var agentsWork: Bool { isPaused || !keepingAwake.isEmpty }
 
     private var coolSince: Date?
+    private let watcher = PauseWatcher()
     private let stoppedURL: URL = {
         let folder = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Library/Application Support/SImulant")
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -37,12 +38,8 @@ final class Monitor {
     }()
 
     init() {
-        if let data = try? Data(contentsOf: stoppedURL), let leftovers = try? JSONDecoder().decode([StoppedProc].self, from: data) {
-            stopped = leftovers
-            resume(reason: nil)
-        } else {
-            try? FileManager.default.removeItem(at: stoppedURL)
-        }
+        stopped = StoppedProc.load(stoppedURL)
+        resume(reason: nil)
         if pausesWhenHot { askForNotifications() }
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.resume(reason: nil) }
@@ -110,6 +107,7 @@ final class Monitor {
                 stopped.removeLast()
                 return
             }
+            watcher.start(stoppedURL)
             if kill(proc.pid, SIGSTOP) != 0 {
                 stopped.removeLast()
             }
@@ -118,13 +116,11 @@ final class Monitor {
     }
 
     private func resume(reason: String?) {
-        let current = Dictionary(Procs.all().map { ($0.pid, $0.start) }, uniquingKeysWith: { first, _ in first })
-        for proc in stopped where current[proc.pid] == proc.start {
-            kill(proc.pid, SIGCONT)
-        }
+        StoppedProc.continueAll(stopped)
         stopped = []
         coolSince = nil
         saveStopped()
+        watcher.stop()
         if let reason { notify("Agents running again", reason) }
     }
 
@@ -166,6 +162,19 @@ final class Monitor {
 struct StoppedProc: Codable, Sendable {
     let pid: pid_t
     let start: UInt64
+
+    static func load(_ url: URL) -> [StoppedProc] {
+        (try? JSONDecoder().decode([StoppedProc].self, from: Data(contentsOf: url))) ?? []
+    }
+
+    // Skips a process that ended and whose number another one has now.
+    static func continueAll(_ list: [StoppedProc]) {
+        guard !list.isEmpty else { return }
+        let current = Dictionary(Procs.all().map { ($0.pid, $0.start) }, uniquingKeysWith: { first, _ in first })
+        for proc in list where current[proc.pid] == proc.start {
+            kill(proc.pid, SIGCONT)
+        }
+    }
 }
 
 enum HeatTargets {
