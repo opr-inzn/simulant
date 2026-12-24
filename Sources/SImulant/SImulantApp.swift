@@ -432,10 +432,7 @@ struct WakeLink: View {
                             .truncationMode(.middle)
                             .textSelection(.enabled)
                         Spacer(minLength: 0)
-                        Button("Copy Topic") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(alertTopic, forType: .string)
-                        }
+                        CopyButton(title: "Copy Topic", text: alertTopic)
                     }
                 }
             }
@@ -458,10 +455,7 @@ struct WakeLink: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
-                    Button("Copy Link") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(link.absoluteString, forType: .string)
-                    }
+                    CopyButton(title: "Copy Link", text: link.absoluteString)
                     Button("Reset Link…", action: reset)
                         .disabled(isAsking)
                         .help("Makes a new link, for when someone else has this one. The old link and its shortcut stop working. Asks for your password.")
@@ -523,6 +517,42 @@ struct WakeLink: View {
         let image = NSImage(size: rep.size)
         image.addRepresentation(rep)
         return image
+    }
+}
+
+// Says Copied with a checkmark for 2 seconds after it copied.
+struct CopyButton: View {
+    let title: String
+    let text: String
+    // Counts the copies, so another click starts the 2 seconds again.
+    @State private var copies = 0
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(text, forType: .string) else { return }
+            copied = true
+            copies += 1
+        } label: {
+            // Both labels are always there, so the button keeps its width.
+            ZStack {
+                Text(title).opacity(copied ? 0 : 1)
+                HStack(spacing: 3) {
+                    Image(systemName: "checkmark")
+                    Text("Copied")
+                }
+                .opacity(copied ? 1 : 0)
+            }
+        }
+        .accessibilityLabel(copied ? "Copied" : title)
+        .task(id: copies) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { copied = false }
+        }
+        // After a reset the new link is not the one that was copied.
+        .onChange(of: text) { copied = false }
     }
 }
 
