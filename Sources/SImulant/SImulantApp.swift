@@ -51,7 +51,7 @@ struct Panel: View {
     @State private var showsWakeLink = false
 
     var body: some View {
-        // The window stops at the bottom of the screen, so a panel taller than that, as with the wake link open, scrolls.
+        // The window stops at the bottom of the screen, so a panel taller than that, as with many agents or the wake link open, scrolls as a whole.
         // A ScrollView asks for its content's full height, so the height is capped here too. Otherwise SwiftUI stretches the window past the screen, with a gap above the content.
         ScrollView {
             content
@@ -92,17 +92,12 @@ struct Panel: View {
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 8)
                     } else {
-                    ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(monitor.active) { thread in
                                 ActiveRow(thread: thread, now: context.date, isPaused: monitor.isPaused)
                             }
                         }
                         .padding(.vertical, 6)
-                    }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(maxHeight: monitor.active.count > 5 ? 380 : nil)
-                    .fixedSize(horizontal: false, vertical: monitor.active.count <= 5)
                     }
 
                     Divider().padding(.vertical, 8)
